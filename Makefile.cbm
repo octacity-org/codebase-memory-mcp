@@ -421,7 +421,7 @@ CBM_ZIG_SRC = src/cbm_zig.zig
 CBM_ZIG_SRCS = $(CBM_ZIG_SRC) src/cbm_zig_c.h src/cli_zig/cbm_cli_zig.zig src/cli/cli_zig.h \
                src/cli/archive.zig src/cli/cli.zig src/cli/commands.zig src/cli/store.zig \
                src/cli/tool_args.zig src/main.zig src/main.h \
-               src/cli/hook_augment.zig src/cli/progress_sink.zig src/cli/progress_sink.h \
+               src/cli/hook_augment.zig src/cli/search_guard.zig src/cli/progress_sink.zig src/cli/progress_sink.h \
                src/cli/cli.h src/mcp/mcp.h src/pipeline/pipeline.h \
                src/pipeline/worker_pool.h \
                src/mcp/mcp.zig src/mcp/server.zig src/mcp/code_tools.zig \

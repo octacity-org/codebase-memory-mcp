@@ -9,6 +9,9 @@
 //! normal search results. SessionStart and SubagentStart payloads get the
 //! codebase-memory-mcp usage reminder instead.
 //!
+//! The opt-in search guard for Bash searches is a separate command
+//! (`hook-guard`, search_guard.zig).
+//!
 //! Cardinal rule: this NEVER blocks a tool call. Every error, timeout, missing
 //! project, or short/odd pattern path results in `exit 0` with NO stdout
 //! output (a clean pass-through). This is what makes issue #362 structurally
@@ -45,44 +48,58 @@ const SESSION_REMINDER =
     "   - get_code_snippet(qualified_name) for exact symbol source (precise ranges)\n" ++
     "   - query_graph(query) for complex Cypher patterns\n" ++
     "   - get_architecture(aspects) for project structure\n" ++
-    "   - search_code(pattern) for text search (graph-augmented grep)\n" ++
-    "2. Use Grep/Glob/Read freely for text, configs, non-code files, and\n" ++
-    "   always Read a file before editing it.\n" ++
+    "   - search_code(pattern) for text and string literals in code (graph-augmented grep)\n" ++
+    "2. Use grep/rg/Grep only as the fallback: for non-code files (docs, configs,\n" ++
+    "   logs), a single named file, older git revisions (git grep PATTERN REF), or\n" ++
+    "   after codebase-memory-mcp returned nothing useful.\n" ++
+    "   Always Read a file before editing it.\n" ++
     "3. If a project is not indexed yet, run index_repository FIRST.\n";
 const SUBAGENT_REMINDER =
     "{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\"," ++
-    "\"additionalContext\":\"Code discovery: prefer codebase-memory-mcp tools " ++
+    "\"additionalContext\":\"Code discovery: use codebase-memory-mcp tools " ++
     "(search_graph, trace_path, get_code_snippet, query_graph, get_architecture, " ++
-    "search_code) over grep/file-read for navigating code. Use Grep/Glob/Read for " ++
-    "text, configs, and non-code files.\"}}\n";
+    "search_code) first for navigating code. Use grep/rg/Grep only as the fallback: " ++
+    "non-code files, a single named file, older git revisions, or after " ++
+    "codebase-memory-mcp returned nothing useful.\"}}\n";
 
 // ── Hard deadline ──────────────────────────────────────────────────
 // A slow SQLite open or query must never stall the agent. When the timer
 // fires we _exit(0) immediately. Output is written exactly once at the very
 // end, so firing mid-work simply yields a clean no-op (no partial JSON).
 
+const DeadlineHandler = *const fn (std.posix.SIG) callconv(.c) void;
+
 fn deadlineExit(_: std.posix.SIG) callconv(.c) void {
     std.c._exit(0);
 }
 
-fn armDeadline() void {
+/// Arm a one-shot timer that runs `handler` after `ms`. Shared with the
+/// search guard, which uses a longer budget and its own handler.
+pub fn armDeadline(comptime ms: comptime_int, handler: DeadlineHandler) void {
     if (is_windows) return; // Windows: rely on settings.json timeout
     const sa: std.posix.Sigaction = .{
-        .handler = .{ .handler = deadlineExit },
+        .handler = .{ .handler = handler },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
     std.posix.sigaction(.ALRM, &sa, null);
 
     var it = std.mem.zeroes(c.struct_itimerval);
-    it.it_value.tv_sec = DEADLINE_MS / 1000;
-    it.it_value.tv_usec = (DEADLINE_MS % 1000) * 1000;
+    it.it_value.tv_sec = ms / 1000;
+    it.it_value.tv_usec = (ms % 1000) * 1000;
+    _ = c.setitimer(c.ITIMER_REAL, &it, null);
+}
+
+/// Cancel the armDeadline timer.
+pub fn disarmDeadline() void {
+    if (is_windows) return;
+    var it = std.mem.zeroes(c.struct_itimerval);
     _ = c.setitimer(c.ITIMER_REAL, &it, null);
 }
 
 // ── stdin ──────────────────────────────────────────────────────────
 
-fn readStdin() ?[*:0]u8 {
+pub fn readStdin() ?[*:0]u8 {
     const buf = interop.mallocN(u8, STDIN_CAP + 1) orelse return null;
     var total: usize = 0;
     while (total < STDIN_CAP) {
@@ -131,7 +148,7 @@ fn extractToken(pattern: ?[*:0]const u8, out: []u8) ?[:0]const u8 {
 
 // ── JSON helpers ───────────────────────────────────────────────────
 
-fn objStr(obj: ?*c.yyjson_val, key: [*:0]const u8) ?[*:0]const u8 {
+pub fn objStr(obj: ?*c.yyjson_val, key: [*:0]const u8) ?[*:0]const u8 {
     const v = if (obj != null) c.yyjson_obj_get(obj, key) else null;
     return if (v != null and c.yyjson_is_str(v)) c.yyjson_get_str(v) else null;
 }
@@ -273,7 +290,7 @@ fn resolveAndQuery(srv: *c.cbm_mcp_server_t, start: [*:0]const u8, token: [:0]co
 }
 
 pub export fn cbm_cmd_hook_augment() c_int {
-    armDeadline();
+    armDeadline(DEADLINE_MS, deadlineExit);
 
     const input = readStdin() orelse return 0;
     defer c.free(input);

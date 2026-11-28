@@ -419,6 +419,17 @@ Hooks always exit 0. The Claude Code hook watches `Grep` and `Glob` (never `Read
 search term matches indexed symbols, adds them as context. Its file is still named
 `cbm-code-discovery-gate` for compatibility with existing installs, but it never gates.
 
+**Optional search guard (Claude Code, macOS and Linux).** Claude Code mostly searches code with
+`grep -r`, `rg` or `git grep` through its Bash tool, which context hooks do not change.
+`codebase-memory-mcp install --enforce-search` adds a `Bash` hook (`hook-guard`) that denies a
+recursive code search inside a git repository unless the session called a codebase-memory-mcp tool
+within its last 3 such searches (`list_projects` and `index_status` don't count). The denial carries
+`search_code` results for the same pattern, or asks for `index_repository` when the repository is
+not indexed. Pipeline filters (`… | grep x`), a single named file, non-code files, older revisions
+(`git grep <pattern> <rev>`), paths outside a git repository and unresolvable paths are never
+blocked. The guard keeps no state (it reads the session transcript) and lets the command run on any
+error. Later `install` and `update` runs keep the choice; `install --no-enforce-search` removes it.
+
 <details>
 <summary>Configure an MCP client by hand</summary>
 

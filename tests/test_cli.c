@@ -3046,9 +3046,9 @@ TEST(cli_claude_exec_hooks_replace_shell_form) {
 }
 
 #ifndef _WIN32
-/* Run `hook-augment` on a payload in a child (it arms a process-wide SIGALRM
+/* Run a hook command on a payload in a child (it arms a process-wide SIGALRM
  * deadline) and return its stdout in a static buffer. */
-static const char *run_hook_augment(const char *dir, const char *payload) {
+static const char *run_hook_cmd(const char *dir, const char *payload, int (*cmd)(void)) {
     char in_path[512], out_path[512];
     snprintf(in_path, sizeof(in_path), "%s/hook-in.json", dir);
     snprintf(out_path, sizeof(out_path), "%s/hook-out.txt", dir);
@@ -3064,7 +3064,7 @@ static const char *run_hook_augment(const char *dir, const char *payload) {
             dup2(out_fd, STDOUT_FILENO) < 0) {
             _exit(2);
         }
-        int rc = cbm_cmd_hook_augment();
+        int rc = cmd();
         (void)fflush(stdout);
         _exit(rc == 0 ? 0 : 1);
     }
@@ -3074,6 +3074,10 @@ static const char *run_hook_augment(const char *dir, const char *payload) {
         return NULL;
     }
     return read_test_file(out_path);
+}
+
+static const char *run_hook_augment(const char *dir, const char *payload) {
+    return run_hook_cmd(dir, payload, cbm_cmd_hook_augment);
 }
 
 /* The exec-form SessionStart/SubagentStart hooks run `hook-augment`, so it
@@ -3089,6 +3093,9 @@ TEST(cli_hook_augment_lifecycle_reminders) {
     ASSERT_NOT_NULL(out);
     ASSERT_NOT_NULL(strstr(out, "CRITICAL - Code Discovery Protocol:"));
     ASSERT_NOT_NULL(strstr(out, "run index_repository FIRST"));
+    /* issue #200: grep is described as the fallback, not as free to use. */
+    ASSERT_NULL(strstr(out, "freely"));
+    ASSERT_NOT_NULL(strstr(out, "only as the fallback"));
 
     out = run_hook_augment(tmpdir, "{\"hook_event_name\":\"SubagentStart\","
                                    "\"agent_type\":\"Explore\"}");
@@ -3099,6 +3106,8 @@ TEST(cli_hook_augment_lifecycle_reminders) {
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(hso, "hookEventName")), "SubagentStart");
     ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(hso, "additionalContext")),
                            "codebase-memory-mcp tools"));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(hso, "additionalContext")),
+                           "only as the fallback"));
     yyjson_doc_free(doc);
 
     /* Other tools still pass through silently. */
@@ -3110,7 +3119,360 @@ TEST(cli_hook_augment_lifecycle_reminders) {
     test_rmdir_r(tmpdir);
     PASS();
 }
+
+/* ── Search guard (issue #200) ─────────────────────────────────── */
+
+static bool guard_blocks(const char *command, const char *cwd) {
+    char root[1024];
+    return cbm_search_guard_blocked_root(command, cwd, root, sizeof(root));
+}
+
+/* The classifier holds only recursive code searches inside a git repository
+ * to the allowance. Each exemption below was a wrong denial in the measured
+ * sessions. */
+TEST(cli_search_guard_classifier) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-guard-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char repo[512], outside[512], path[768], cmd[1024], root[1024];
+    snprintf(repo, sizeof(repo), "%s/repo", tmpdir);
+    snprintf(outside, sizeof(outside), "%s/outside", tmpdir);
+    snprintf(path, sizeof(path), "%s/src", repo);
+    ASSERT_EQ(test_mkdirp(path), 0);
+    snprintf(path, sizeof(path), "%s/docs", repo);
+    ASSERT_EQ(test_mkdirp(path), 0);
+    snprintf(path, sizeof(path), "%s/.git", repo);
+    ASSERT_EQ(test_mkdirp(path), 0);
+    ASSERT_EQ(test_mkdirp(outside), 0);
+    snprintf(path, sizeof(path), "%s/src/a.c", repo);
+    ASSERT_EQ(write_test_file(path, "int needle;\n"), 0);
+    snprintf(path, sizeof(path), "%s/README.md", repo);
+    ASSERT_EQ(write_test_file(path, "needle\n"), 0);
+    snprintf(path, sizeof(path), "%s/docs/x.md", repo);
+    ASSERT_EQ(write_test_file(path, "needle\n"), 0);
+
+    /* Recursive code searches in the repository. */
+    ASSERT_TRUE(cbm_search_guard_blocked_root("grep -rn needle src", repo, root, sizeof(root)));
+    ASSERT_STR_EQ(root, repo);
+    ASSERT_TRUE(guard_blocks("rg needle", repo));
+    ASSERT_TRUE(guard_blocks("ag needle", repo));
+    ASSERT_TRUE(guard_blocks("ack needle", repo));
+    ASSERT_TRUE(guard_blocks("git grep needle", repo));
+    ASSERT_TRUE(guard_blocks("git grep -n needle -- src", repo));
+    ASSERT_TRUE(guard_blocks("grep -R --include='*.c' needle .", repo));
+    ASSERT_TRUE(guard_blocks("rg -t c needle", repo));
+    ASSERT_TRUE(guard_blocks("FOO=1 rg needle src docs", repo));
+    ASSERT_TRUE(guard_blocks("rg needle src 2>/dev/null", repo));
+    ASSERT_TRUE(guard_blocks("echo start; rg needle && echo done", repo));
+    /* A `|` inside a quoted pattern does not split the command. */
+    ASSERT_TRUE(guard_blocks("rg 'needle|other' src", repo));
+    ASSERT_TRUE(guard_blocks("grep -rE \"needle|other\" src | head -5", repo));
+    /* `cd DIR &&` is followed to where the search runs. */
+    ASSERT_TRUE(guard_blocks("cd src && rg needle", repo));
+    snprintf(cmd, sizeof(cmd), "cd %s && rg needle", repo);
+    ASSERT_TRUE(guard_blocks(cmd, outside));
+
+    /* Not searches. */
+    ASSERT_FALSE(guard_blocks("ls -la", repo));
+    ASSERT_FALSE(guard_blocks("grep needle src/a.c", repo));
+    ASSERT_FALSE(guard_blocks("rg --files", repo));
+    ASSERT_FALSE(guard_blocks("echo 'run rg needle | cat'", repo));
+    /* Pipeline filters. */
+    ASSERT_FALSE(guard_blocks("cat src/a.c | grep -r needle", repo));
+    ASSERT_FALSE(guard_blocks("git log --oneline | rg needle", repo));
+    /* One named file. */
+    ASSERT_FALSE(guard_blocks("rg needle src/a.c", repo));
+    ASSERT_FALSE(guard_blocks("grep -rn needle src/a.c 2>/dev/null", repo));
+    /* Non-code files: by path, include glob and type. */
+    ASSERT_FALSE(guard_blocks("rg needle README.md docs/x.md", repo));
+    ASSERT_FALSE(guard_blocks("rg needle -g '*.md'", repo));
+    ASSERT_FALSE(guard_blocks("grep -r --include=*.yml needle .", repo));
+    ASSERT_FALSE(guard_blocks("grep -r --include '*.{yml,yaml}' needle .", repo));
+    ASSERT_FALSE(guard_blocks("rg -t md needle", repo));
+    ASSERT_FALSE(guard_blocks("rg --type=json needle", repo));
+    /* Outside any git repository. */
+    ASSERT_FALSE(guard_blocks("rg needle", outside));
+    snprintf(cmd, sizeof(cmd), "rg needle %s", outside);
+    ASSERT_FALSE(guard_blocks(cmd, repo));
+    snprintf(cmd, sizeof(cmd), "cd %s && grep -r needle .", outside);
+    ASSERT_FALSE(guard_blocks(cmd, repo));
+    /* Paths that cannot be resolved. */
+    ASSERT_FALSE(guard_blocks("rg needle \"$DIR/src\"", repo));
+    ASSERT_FALSE(guard_blocks("cd \"$ROOT\" && rg needle", repo));
+    /* A here-document body is not a command. */
+    ASSERT_FALSE(
+        guard_blocks("python3 - <<'EOF'\nimport os\nos.system('x')\nrg needle src\nEOF", repo));
+    ASSERT_TRUE(guard_blocks("cat <<EOF\ntext\nEOF\nrg needle src", repo));
+
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
+/* `git grep <pattern> <rev>` searches an older revision, which the index does
+ * not hold, so it is never blocked. */
+TEST(cli_search_guard_older_revision) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-guardrev-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char cmd[1024], path[512];
+    snprintf(path, sizeof(path), "%s/src", tmpdir);
+    ASSERT_EQ(test_mkdirp(path), 0);
+    snprintf(cmd, sizeof(cmd),
+             "git -C '%s' init -q >/dev/null 2>&1 && git -C '%s' -c user.name=t "
+             "-c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty "
+             "-m init >/dev/null 2>&1",
+             tmpdir, tmpdir);
+    ASSERT_EQ(system(cmd), 0);
+
+    ASSERT_FALSE(guard_blocks("git grep needle HEAD", tmpdir));
+    ASSERT_FALSE(guard_blocks("git grep -n needle HEAD -- src", tmpdir));
+    ASSERT_TRUE(guard_blocks("git grep needle src", tmpdir));
+    ASSERT_TRUE(guard_blocks("git grep needle", tmpdir));
+
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
+static void guard_tool_use(FILE *f, const char *id, const char *name, const char *command,
+                           const char *cwd) {
+    fprintf(f,
+            "{\"type\":\"assistant\",\"cwd\":\"%s\",\"message\":{\"role\":\"assistant\","
+            "\"content\":[{\"type\":\"tool_use\",\"id\":\"%s\",\"name\":\"%s\","
+            "\"input\":{\"command\":\"%s\"}}]}}\n",
+            cwd, id, name, command);
+}
+
+/* Write a transcript: one tool call per character of `shape`. 'c' is an
+ * unlocking codebase-memory-mcp call, 'l' is list_projects, 's' is a recursive
+ * search that ran, 'd' is a search the guard denied. */
+static void guard_write_transcript(const char *path, const char *shape, const char *cwd) {
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    for (int i = 0; shape[i]; i++) {
+        char id[32];
+        snprintf(id, sizeof(id), "toolu_%d", i);
+        switch (shape[i]) {
+        case 'c':
+            guard_tool_use(f, id, "mcp__codebase-memory-mcp__search_graph", "", cwd);
+            break;
+        case 'l':
+            guard_tool_use(f, id, "mcp__codebase-memory-mcp__list_projects", "", cwd);
+            break;
+        default:
+            guard_tool_use(f, id, "Bash", "rg guard_needle", cwd);
+            fprintf(f,
+                    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":["
+                    "{\"type\":\"tool_result\",\"tool_use_id\":\"%s\",\"content\":\"%s\"}]}}\n",
+                    id, shape[i] == 'd' ? "[cbm-guard] Recursive code search is blocked" : "ok");
+            break;
+        }
+    }
+    fclose(f);
+}
+
+/* Run the guard on `rg guard_needle` in `repo` against a transcript of `shape`
+ * (NULL = no transcript file). Returns the hook's stdout. */
+static const char *guard_run(const char *dir, const char *repo, const char *shape) {
+    char transcript[512], payload[2048];
+    snprintf(transcript, sizeof(transcript), "%s/transcript.jsonl", dir);
+    if (shape) {
+        guard_write_transcript(transcript, shape, repo);
+    } else {
+        cbm_unlink(transcript);
+    }
+    snprintf(payload, sizeof(payload),
+             "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\","
+             "\"tool_input\":{\"command\":\"rg guard_needle\"},\"cwd\":\"%s\","
+             "\"transcript_path\":\"%s\"}",
+             repo, transcript);
+    return run_hook_cmd(dir, payload, cbm_cmd_hook_guard);
+}
+
+static bool guard_index(const char *repo) {
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}", repo);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new();
+    if (!srv)
+        return false;
+    char *resp = cbm_mcp_handle_tool(srv, "index_repository", args);
+    bool ok = resp && strstr(resp, "indexed") != NULL;
+    free(resp);
+    cbm_mcp_server_free(srv);
+    return ok;
+}
+
+/* The unlock rule end to end: a codebase-memory-mcp call allows the next three
+ * recursive searches, denied attempts do not use the allowance, status checks
+ * do not unlock, the denial answers with search_code results, and every
+ * failure lets the command run. */
+TEST(cli_search_guard_allowance_and_denial) {
+#if !CBM_WITH_ZOVA
+    PASS();
+#else
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-guarde2e-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char repo[512], other[512], cache[512], path[768];
+    snprintf(repo, sizeof(repo), "%s/repo", tmpdir);
+    snprintf(other, sizeof(other), "%s/other", tmpdir);
+    snprintf(cache, sizeof(cache), "%s/cache", tmpdir);
+    snprintf(path, sizeof(path), "%s/.git", repo);
+    ASSERT_EQ(test_mkdirp(path), 0);
+    ASSERT_EQ(test_mkdirp(other), 0);
+    ASSERT_EQ(test_mkdirp(cache), 0);
+    snprintf(path, sizeof(path), "%s/app.py", repo);
+    ASSERT_EQ(write_test_file(path, "def guard_needle():\n    return 1\n"), 0);
+    snprintf(path, sizeof(path), "%s/lib.py", other);
+    ASSERT_EQ(write_test_file(path, "def unrelated():\n    return 2\n"), 0);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    bool other_indexed = guard_index(other);
+
+    /* Fail open: no transcript to derive the allowance from. */
+    const char *out = guard_run(tmpdir, repo, NULL);
+    bool no_transcript_allows = out && out[0] == '\0';
+    /* Allowance boundary: two searches used -> allowed, three -> denied. */
+    out = guard_run(tmpdir, repo, "css");
+    bool two_used_allows = out && out[0] == '\0';
+    out = guard_run(tmpdir, repo, "csss");
+    bool three_used_denies = out && strstr(out, "\"permissionDecision\":\"deny\"") &&
+                             strstr(out, "[cbm-guard]") && strstr(out, "is not indexed") &&
+                             strstr(out, "index_repository");
+    if (!three_used_denies) {
+        printf("  guard (3 used, unindexed): %s\n", out ? out : "(null)");
+    }
+    /* A denied attempt does not use the allowance. */
+    out = guard_run(tmpdir, repo, "cssd");
+    bool denied_not_counted = out && out[0] == '\0';
+    /* list_projects is a status check, not codebase-memory-mcp use. */
+    out = guard_run(tmpdir, repo, "l");
+    bool status_check_does_not_unlock = out && strstr(out, "\"permissionDecision\":\"deny\"");
+    /* A later codebase-memory-mcp call resets the allowance. */
+    out = guard_run(tmpdir, repo, "csssc");
+    bool cbm_call_unlocks = out && out[0] == '\0';
+
+    /* Indexed repository: the denial carries search_code results. */
+    bool repo_indexed = guard_index(repo);
+    out = guard_run(tmpdir, repo, "csss");
+    bool denial_answers = false;
+    if (out) {
+        yyjson_doc *doc = yyjson_read(out, strlen(out), 0);
+        yyjson_val *hso = yyjson_obj_get(yyjson_doc_get_root(doc), "hookSpecificOutput");
+        const char *decision = yyjson_get_str(yyjson_obj_get(hso, "permissionDecision"));
+        const char *reason = yyjson_get_str(yyjson_obj_get(hso, "permissionDecisionReason"));
+        denial_answers = decision && strcmp(decision, "deny") == 0 && reason &&
+                         strncmp(reason, "[cbm-guard]", 11) == 0 &&
+                         strstr(reason, "The guard ran search_code for you:") &&
+                         strstr(reason, "pattern=\"guard_needle\"") && strstr(reason, "app.py") &&
+                         strstr(reason, "allows the next 3");
+        if (!denial_answers) {
+            printf("  guard denial: %s\n", out);
+        }
+        yyjson_doc_free(doc);
+    }
+    /* Other tools are never the guard's business. */
+    out = run_hook_cmd(tmpdir,
+                       "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\","
+                       "\"tool_input\":{\"pattern\":\"guard_needle\"}}",
+                       cbm_cmd_hook_guard);
+    bool other_tool_ignored = out && out[0] == '\0';
+
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(other_indexed);
+    ASSERT_TRUE(no_transcript_allows);
+    ASSERT_TRUE(two_used_allows);
+    ASSERT_TRUE(three_used_denies);
+    ASSERT_TRUE(denied_not_counted);
+    ASSERT_TRUE(status_check_does_not_unlock);
+    ASSERT_TRUE(cbm_call_unlocks);
+    ASSERT_TRUE(repo_indexed);
+    ASSERT_TRUE(denial_answers);
+    ASSERT_TRUE(other_tool_ignored);
+    PASS();
 #endif
+}
+#endif
+
+/* issue #200: the search guard is opt-in. Install adds it only when asked,
+ * later runs keep and refresh that choice, and a user's own Bash hooks are
+ * never touched. */
+TEST(cli_search_guard_hook_is_opt_in) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-guardhook-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char cfg[512];
+    snprintf(cfg, sizeof(cfg), "%s/settings.json", tmpdir);
+    write_test_file(cfg,
+                    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\","
+                    "\"hooks\":[{\"type\":\"command\",\"command\":\"echo user-bash-hook\"}]}]}}");
+
+    /* A plain install (mode -1) registers no guard. */
+    ASSERT_EQ(cbm_upsert_claude_exec_hooks(cfg, "/opt/a/codebase-memory-mcp"), 0);
+    ASSERT_EQ(cbm_claude_search_guard_hooks(cfg, "/opt/a/codebase-memory-mcp", -1), 0);
+    ASSERT_NULL(strstr(read_test_file(cfg), "hook-guard"));
+
+    /* --enforce-search registers it once, next to the user's Bash hook. */
+    for (int pass = 0; pass < 2; pass++) {
+        ASSERT_EQ(cbm_claude_search_guard_hooks(cfg, "/opt/a/codebase-memory-mcp", 1), 1);
+    }
+    const char *d = read_test_file(cfg);
+    ASSERT_NOT_NULL(d);
+    yyjson_doc *doc = yyjson_read(d, strlen(d), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *pre =
+        yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "hooks"), "PreToolUse");
+    int guards = 0, user_hooks = 0;
+    size_t i, n;
+    yyjson_val *entry;
+    yyjson_arr_foreach(pre, i, n, entry) {
+        yyjson_val *h = yyjson_arr_get(yyjson_obj_get(entry, "hooks"), 0);
+        const char *arg = yyjson_get_str(yyjson_arr_get(yyjson_obj_get(h, "args"), 0));
+        const char *cmd = yyjson_get_str(yyjson_obj_get(h, "command"));
+        const char *matcher = yyjson_get_str(yyjson_obj_get(entry, "matcher"));
+        if (arg && strcmp(arg, "hook-guard") == 0 && matcher && strcmp(matcher, "Bash") == 0) {
+            guards++;
+        }
+        if (cmd && strcmp(cmd, "echo user-bash-hook") == 0) {
+            user_hooks++;
+        }
+    }
+    yyjson_doc_free(doc);
+    ASSERT_EQ(guards, 1);
+    ASSERT_EQ(user_hooks, 1);
+
+    /* A later install or update (mode -1) keeps it and refreshes the binary;
+     * re-registering the other hooks does not disturb it. */
+    ASSERT_EQ(cbm_upsert_claude_exec_hooks(cfg, "/opt/b/codebase-memory-mcp"), 0);
+    ASSERT_EQ(cbm_claude_search_guard_hooks(cfg, "/opt/b/codebase-memory-mcp", -1), 1);
+    d = read_test_file(cfg);
+    ASSERT_NOT_NULL(strstr(d, "hook-guard"));
+    ASSERT_NULL(strstr(d, "/opt/a/"));
+
+    /* --no-enforce-search and uninstall remove it and nothing else. */
+    ASSERT_EQ(cbm_claude_search_guard_hooks(cfg, NULL, 0), 0);
+    d = read_test_file(cfg);
+    ASSERT_NULL(strstr(d, "hook-guard"));
+    ASSERT_NOT_NULL(strstr(d, "echo user-bash-hook"));
+    ASSERT_NOT_NULL(strstr(d, "hook-augment"));
+
+    test_rmdir_r(tmpdir);
+    PASS();
+}
 
 /* issue #384: the PreToolUse gate shim must never use a predictable /tmp
  * filename (the old `/tmp/cbm-code-discovery-gate-$PPID` was a symlink-attack
@@ -4412,7 +4774,11 @@ SUITE(cli) {
     RUN_TEST(cli_claude_exec_hooks_replace_shell_form);
 #ifndef _WIN32
     RUN_TEST(cli_hook_augment_lifecycle_reminders);
+    RUN_TEST(cli_search_guard_classifier);
+    RUN_TEST(cli_search_guard_older_revision);
+    RUN_TEST(cli_search_guard_allowance_and_denial);
 #endif
+    RUN_TEST(cli_search_guard_hook_is_opt_in);
     RUN_TEST(cli_detect_agents_finds_gemini);
     RUN_TEST(cli_detect_agents_finds_zed);
     RUN_TEST(cli_detect_agents_finds_antigravity);

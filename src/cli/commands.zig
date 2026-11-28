@@ -315,6 +315,9 @@ const Plan = std.ArrayList(PlanEntry);
 
 var install_plan: ?*Plan = null;
 var install_replace_config = false;
+/// Search guard choice for this run: 1 = --enforce-search, 0 =
+/// --no-enforce-search, -1 = keep what settings.json already has.
+var install_search_guard: c_int = -1;
 var install_config_conflicts: c_int = 0;
 
 const ConfigDecision = enum { write, unchanged, conflict };
@@ -417,6 +420,15 @@ fn installClaudeCodeConfig(home: CStr, binary_path: CStr, force: bool, dry_run: 
     _ = c.printf("  hooks: PreToolUse (Grep/Glob search-graph augmenter, non-blocking)\n");
     _ = c.printf("  hooks: SessionStart (MCP usage reminder on startup/resume/clear/compact)\n");
     _ = c.printf("  hooks: SubagentStart (MCP usage reminder for subagents)\n");
+    if (is_windows) {
+        if (install_search_guard > 0) _ = c.printf("  note: --enforce-search is not supported on Windows; skipped\n");
+    } else {
+        const guard_on = if (dry_run)
+            install_search_guard > 0
+        else
+            cli.cbm_claude_search_guard_hooks(settings_path, binary_path, install_search_guard) == 1;
+        if (guard_on) _ = c.printf("  hooks: PreToolUse (Bash search guard, blocking; remove with --no-enforce-search)\n");
+    }
 
     // Migration nudge: when CLAUDE_CONFIG_DIR is set and a legacy ~/.claude tree
     // still exists, mention it so users can clean up stale artifacts.
@@ -871,7 +883,8 @@ pub export fn cbm_build_install_plan_json(home: [*c]const u8, binary_path: [*c]c
 fn printInstallHelp() void {
     _ = c.printf("codebase-memory-mcp install %s\n\n", cli.cbm_cli_get_version());
     _ = c.printf("Usage:\n");
-    _ = c.printf("  codebase-memory-mcp install [-y|-n] [--replace] [--replace-config] [--dry-run] [--plan]\n\n");
+    _ = c.printf("  codebase-memory-mcp install [-y|-n] [--replace] [--replace-config] [--enforce-search]\n");
+    _ = c.printf("                              [--dry-run] [--plan]\n\n");
     _ = c.printf("Options:\n");
     _ = c.printf("  --help           Print this help and make no changes\n");
     _ = c.printf("  --plan           Print the files install would touch as JSON and make no changes\n");
@@ -879,6 +892,11 @@ fn printInstallHelp() void {
     _ = c.printf("  --replace        Replace an existing installed binary without prompting\n");
     _ = c.printf("  --force          Legacy alias for --replace; also refresh installed skills\n");
     _ = c.printf("  --replace-config Replace existing MCP entries that point to another binary\n");
+    _ = c.printf("  --enforce-search Claude Code: deny recursive Bash code searches (grep -r, rg, git grep)\n");
+    _ = c.printf("                   unless a codebase-memory-mcp call was made within the last 3;\n");
+    _ = c.printf("                   the denial carries search_code results. Off by default; the\n");
+    _ = c.printf("                   choice is kept by later install and update runs\n");
+    _ = c.printf("  --no-enforce-search  Remove the search guard\n");
     _ = c.printf("  -y, --yes        Answer yes to prompts\n");
     _ = c.printf("  -n, --no         Answer no to prompts\n");
 }
@@ -909,6 +927,13 @@ pub export fn cbm_cmd_install(argc: c_int, argv: [*c][*c]u8) c_int {
     var replace_binary = force or hasArg(argc, argv, &.{"--replace"});
     const replace_config = hasArg(argc, argv, &.{"--replace-config"});
     const plan = hasArg(argc, argv, &.{"--plan"});
+    install_search_guard = if (hasArg(argc, argv, &.{"--no-enforce-search"}))
+        0
+    else if (hasArg(argc, argv, &.{"--enforce-search"}))
+        1
+    else
+        -1;
+    defer install_search_guard = -1;
 
     const home = c.cbm_get_home_dir();
     if (home == null) {
@@ -1090,6 +1115,7 @@ fn uninstallClaudeCode(home: CStr, dry_run: bool) void {
         _ = cli.cbm_remove_claude_hooks(settings_path);
         _ = cli.removeSessionHooks(settings_path);
         _ = cli.cbm_remove_claude_subagent_hooks(settings_path);
+        _ = cli.cbm_claude_search_guard_hooks(settings_path, null, 0);
     }
     _ = c.printf("  removed PreToolUse + SessionStart + SubagentStart hooks\n");
 }

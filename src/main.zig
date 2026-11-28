@@ -603,6 +603,10 @@ fn handleSubcommand(argc: c_int, argv: Argv, version: CStr) c_int {
             initMemoryBudget();
             return c.cbm_cmd_hook_augment();
         }
+        if (strEq(arg, "hook-guard")) {
+            initMemoryBudget();
+            return c.cbm_cmd_hook_guard();
+        }
         if (strEq(arg, "install")) return c.cbm_cmd_install(sub_argc, sub_argv);
         if (strEq(arg, "uninstall")) return c.cbm_cmd_uninstall(sub_argc, sub_argv);
         if (strEq(arg, "update")) return c.cbm_cmd_update(sub_argc, sub_argv);

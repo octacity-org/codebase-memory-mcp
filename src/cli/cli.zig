@@ -361,7 +361,7 @@ const skill_head =
     "| Cross-service edges | `query_graph` with Cypher |\n" ++
     "| Impact of local changes | `detect_changes(project=...)` |\n" ++
     "| Risk-classified trace | `trace_path(risk_labels=true)` |\n" ++
-    "| Text search | `search_code` or Grep |\n" ++
+    "| Text search in code | `search_code` (grep only for non-code files, a single file, or older revisions) |\n" ++
     "| Was this file fully parsed? | `check_index_coverage(paths=[...])` |\n" ++
     "\n" ++
     "## Projects\n" ++
@@ -1343,6 +1343,11 @@ const CMM_HOOK_TIMEOUT_SEC = 5;
 /// hook-augment`; hook-augment dispatches on the payload's hook_event_name
 /// (upstream 7d20ff93).
 const CMM_HOOK_EXEC_ARG = "hook-augment";
+/// The opt-in search guard (`install --enforce-search`, issue #200) is the
+/// one hook that can deny a tool call. It is registered on its own matcher
+/// as `<binary> hook-guard` and only when asked for.
+const CMM_GUARD_MATCHER = "Bash";
+const CMM_GUARD_EXEC_ARG = "hook-guard";
 
 /// Old matcher values from previous versions — recognized during upgrade so
 /// upsert/remove can clean them up before inserting the current matcher.
@@ -1350,12 +1355,14 @@ const cmm_claude_old_matchers = [_][]const u8{ "Grep|Glob|Read|Search", "Grep|Gl
 const cmm_gemini_old_matchers = [_][]const u8{"google_search|read_file|grep_search"};
 
 /// True when a hook object is our exec form: "args" is exactly
-/// [CMM_HOOK_EXEC_ARG].
+/// [CMM_HOOK_EXEC_ARG] or [CMM_GUARD_EXEC_ARG].
 fn isCmmExecHook(hook: ?*MutVal) bool {
     const args = if (isObj(hook)) objGet(hook, "args") else null;
     if (!isArr(args) or c.yyjson_mut_arr_size(args) != 1) return false;
     const arg = c.yyjson_mut_arr_get(args, 0);
-    return arg != null and c.yyjson_mut_is_str(arg) and cEql(c.yyjson_mut_get_str(arg), CMM_HOOK_EXEC_ARG);
+    if (arg == null or !c.yyjson_mut_is_str(arg)) return false;
+    const text = c.yyjson_mut_get_str(arg);
+    return cEql(text, CMM_HOOK_EXEC_ARG) or cEql(text, CMM_GUARD_EXEC_ARG);
 }
 
 /// Whether a hook array entry is ours (current matcher or a known old one).
@@ -1609,9 +1616,11 @@ pub fn installSessionReminderScript(home: CStr) void {
             "echo    - get_code_snippet(qualified_name) for exact symbol source (precise ranges)\r\n" ++
             "echo    - query_graph(query) for complex Cypher patterns\r\n" ++
             "echo    - get_architecture(aspects) for project structure\r\n" ++
-            "echo    - search_code(pattern) for text search (graph-augmented grep)\r\n" ++
-            "echo 2. Use Grep/Glob/Read freely for text, configs, non-code files, and\r\n" ++
-            "echo    always Read a file before editing it.\r\n" ++
+            "echo    - search_code(pattern) for text and string literals in code (graph-augmented grep)\r\n" ++
+            "echo 2. Use grep/rg/Grep only as the fallback: for non-code files (docs, configs,\r\n" ++
+            "echo    logs), a single named file, older git revisions (git grep PATTERN REF), or\r\n" ++
+            "echo    after codebase-memory-mcp returned nothing useful.\r\n" ++
+            "echo    Always Read a file before editing it.\r\n" ++
             "echo 3. If a project is not indexed yet, run index_repository FIRST.\r\n"
     else
         "#!/usr/bin/env bash\n" ++
@@ -1625,9 +1634,11 @@ pub fn installSessionReminderScript(home: CStr) void {
             "   - get_code_snippet(qualified_name) for exact symbol source (precise ranges)\n" ++
             "   - query_graph(query) for complex Cypher patterns\n" ++
             "   - get_architecture(aspects) for project structure\n" ++
-            "   - search_code(pattern) for text search (graph-augmented grep)\n" ++
-            "2. Use Grep/Glob/Read freely for text, configs, non-code files, and\n" ++
-            "   always Read a file before editing it.\n" ++
+            "   - search_code(pattern) for text and string literals in code (graph-augmented grep)\n" ++
+            "2. Use grep/rg/Grep only as the fallback: for non-code files (docs, configs,\n" ++
+            "   logs), a single named file, older git revisions (git grep PATTERN REF), or\n" ++
+            "   after codebase-memory-mcp returned nothing useful.\n" ++
+            "   Always Read a file before editing it.\n" ++
             "3. If a project is not indexed yet, run index_repository FIRST.\n" ++
             "REMINDER\n";
     writeHookScript(&script_path, text);
@@ -1671,10 +1682,11 @@ pub fn installSubagentReminderScript(home: CStr) void {
     // backslashes, or newlines, so the JSON below is valid as written — no
     // runtime escaping (and no python3/jq dependency) is required.
     const json = "{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\"," ++
-        "\"additionalContext\":\"Code discovery: prefer codebase-memory-mcp tools " ++
+        "\"additionalContext\":\"Code discovery: use codebase-memory-mcp tools " ++
         "(search_graph, trace_path, get_code_snippet, query_graph, get_architecture, " ++
-        "search_code) over grep/file-read for navigating code. Use Grep/Glob/Read for " ++
-        "text, configs, and non-code files.\"}}";
+        "search_code) first for navigating code. Use grep/rg/Grep only as the fallback: " ++
+        "non-code files, a single named file, older git revisions, or after " ++
+        "codebase-memory-mcp returned nothing useful.\"}}";
     const text = if (is_windows)
         // cmd variant: one echo with the JSON verbatim (no cmd metacharacters).
         "@echo off\r\n" ++
@@ -1719,6 +1731,52 @@ pub export fn cbm_upsert_claude_exec_hooks(settings_path: [*c]const u8, binary_p
     if (upsertSessionHooks(settings_path, binary_path) != 0) rc = CLI_ERR;
     if (upsertClaudeSubagentHooksWithBinary(settings_path, binary_path) != 0) rc = CLI_ERR;
     return rc;
+}
+
+/// True when settings_path registers the search guard.
+fn hasSearchGuardHook(settings_path: CStr) bool {
+    const mdoc = loadJsonForRemoval(settings_path) orelse return false;
+    defer c.yyjson_mut_doc_free(mdoc);
+    const event_arr = objGet(objGet(c.yyjson_mut_doc_get_root(mdoc), "hooks"), "PreToolUse");
+    if (!isArr(event_arr)) return false;
+    var iter: c.yyjson_mut_arr_iter = undefined;
+    _ = c.yyjson_mut_arr_iter_init(event_arr, &iter);
+    while (c.yyjson_mut_arr_iter_next(&iter)) |entry| {
+        if (isCmmHookEntry(entry, CMM_GUARD_MATCHER, &.{}, CMM_GUARD_EXEC_ARG)) return true;
+    }
+    return false;
+}
+
+/// Register, refresh or remove the opt-in search guard hook (`<binary_path>
+/// hook-guard` on the Bash matcher). mode > 0 registers it, mode == 0 removes
+/// it, and mode < 0 keeps the current choice: an existing registration is
+/// refreshed to binary_path, and nothing is added. A user's own Bash hooks
+/// are never touched. Returns 1 when the guard is registered afterwards, 0
+/// when it is not, CLI_ERR on failure.
+pub export fn cbm_claude_search_guard_hooks(settings_path: [*c]const u8, binary_path: [*c]const u8, mode: c_int) c_int {
+    if (settings_path == null) return CLI_ERR;
+    if (mode == 0 or (mode < 0 and !hasSearchGuardHook(settings_path))) {
+        if (hasSearchGuardHook(settings_path)) {
+            _ = removeHooksJson(.{
+                .settings_path = settings_path,
+                .hook_event = "PreToolUse",
+                .matcher_str = CMM_GUARD_MATCHER,
+                .match_command_substr = CMM_GUARD_EXEC_ARG,
+            });
+        }
+        return 0;
+    }
+    if (binary_path == null or binary_path[0] == 0) return CLI_ERR;
+    const rc = upsertHooksJson(.{
+        .settings_path = settings_path,
+        .hook_event = "PreToolUse",
+        .matcher_str = CMM_GUARD_MATCHER,
+        .command_str = binary_path,
+        .command_arg = CMM_GUARD_EXEC_ARG,
+        .timeout_sec = CMM_HOOK_TIMEOUT_SEC,
+        .match_command_substr = CMM_GUARD_EXEC_ARG,
+    });
+    return if (rc == 0) 1 else CLI_ERR;
 }
 
 pub export fn cbm_remove_claude_subagent_hooks(settings_path: [*c]const u8) c_int {

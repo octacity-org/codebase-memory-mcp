@@ -16,6 +16,7 @@ comptime {
     checkExports(@import("cli/cli.zig"));
     checkExports(@import("cli/commands.zig"));
     checkExports(@import("cli/hook_augment.zig"));
+    checkExports(@import("cli/search_guard.zig"));
     checkExports(@import("cli/progress_sink.zig"));
     checkExports(@import("cli/store.zig"));
     checkExports(@import("cli/tool_args.zig"));

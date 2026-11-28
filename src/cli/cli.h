@@ -355,6 +355,22 @@ int cbm_cmd_where(int argc, char **argv);
  * path returns 0 with no stdout output. */
 int cbm_cmd_hook_augment(void);
 
+/* hook-guard: the opt-in Claude Code search guard (`install --enforce-search`,
+ * issue #200). A PreToolUse hook for Bash that denies a recursive code search
+ * in a git repository unless the session made a codebase-memory-mcp call
+ * within its last 3 such searches; the denial carries search_code results.
+ * Fails open: every error path returns 0 with no stdout output. */
+int cbm_cmd_hook_guard(void);
+
+/* Classifier seam for tests: true when `command`, run in `cwd`, is a code
+ * search the guard holds to the allowance. Writes the repository root to out. */
+bool cbm_search_guard_blocked_root(const char *command, const char *cwd, char *out, size_t out_sz);
+
+/* Register (mode > 0), remove (mode == 0) or keep-and-refresh (mode < 0) the
+ * search guard hook in Claude Code settings.json. Returns 1 when the guard is
+ * registered afterwards, 0 when it is not, -1 on failure. */
+int cbm_claude_search_guard_hooks(const char *settings_path, const char *binary_path, int mode);
+
 /* True for an absolute path the augmenter can walk up: POSIX "/..." or a
  * Windows drive root — "X:/..." or a bare "X:" (callers normalize '\\' to '/'
  * first). Exposed for tests — regression coverage for the Windows drive-letter
