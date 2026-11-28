@@ -499,6 +499,24 @@ pub export fn cbm_suppress_weak_local_binding_call(
     return weakShortNameStrategy(strategy);
 }
 
+/// Import-binding counterpart of the local-binding guard above (#66 item 1,
+/// upstream 2345). An import binds the identifier for the whole module; when
+/// that import is external it never materializes, and the call falls through
+/// to project-wide short-name strategies (`from unittest.mock import patch;
+/// patch()` -> a REST view's `patch` handler). The caller decides whether the
+/// binding contradicts the target (cbm_python_import_binding_contradicts, a
+/// scope fact about this file); only weak strategies are dropped, so
+/// import_map / same_module / lsp_* edges are kept. Pure; unit-tested in
+/// test_registry.c.
+pub export fn cbm_suppress_weak_import_bound_call(
+    enabled: bool,
+    import_binding_contradicts: bool,
+    strategy: CStr,
+) bool {
+    if (!enabled or !import_binding_contradicts) return false;
+    return weakShortNameStrategy(strategy);
+}
+
 fn jsTsFamily(lang: c.CBMLanguage) bool {
     return lang == c.CBM_LANG_JAVASCRIPT or lang == c.CBM_LANG_TYPESCRIPT or lang == c.CBM_LANG_TSX;
 }

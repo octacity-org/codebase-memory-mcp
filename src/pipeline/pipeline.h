@@ -423,6 +423,16 @@ bool cbm_suppress_zig_qualified_member(bool is_zig, bool is_method, const char *
 bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_bound,
                                           const char *strategy);
 
+/* Import-binding counterpart (#66 item 1). True when the callee's root
+ * identifier is bound by an external import of this file whose module chain
+ * contradicts the resolved target (`from unittest.mock import patch; patch()`
+ * must not bind a project `PkgConfigView.patch`), and the match came from a
+ * weak short-name strategy. Same drop-list as the guards above; the language
+ * set lives at the call site (pass_parallel.c).
+ * Pure; unit-tested in test_registry.c. */
+bool cbm_suppress_weak_import_bound_call(bool enabled, bool import_binding_contradicts,
+                                         const char *strategy);
+
 /* True for the weak short-name strategies the two guards above drop
  * (suffix_match / unique_name / field_type_hint / fuzzy): a match by name
  * alone, with no import, receiver or module evidence. Pure; unit-tested in

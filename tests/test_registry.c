@@ -6,6 +6,7 @@
  */
 #include "test_framework.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/pipeline_internal.h" /* cbm_python_import_binding_contradicts (#66) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -922,6 +923,99 @@ TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies) {
     PASS();
 }
 
+/* #66 item 1: the import-binding guard drops only weak strategies, and only
+ * when the caller established that the file's import contradicts the target. */
+TEST(import_binding_suppress_drops_only_weak_contradicted_calls) {
+    ASSERT_TRUE(cbm_suppress_weak_import_bound_call(true, true, "unique_name"));
+    ASSERT_TRUE(cbm_suppress_weak_import_bound_call(true, true, "suffix_match"));
+    ASSERT_TRUE(cbm_suppress_weak_import_bound_call(true, true, "field_type_hint"));
+    ASSERT_TRUE(cbm_suppress_weak_import_bound_call(true, true, "fuzzy"));
+    ASSERT_FALSE(cbm_suppress_weak_import_bound_call(true, false, "unique_name"));
+    ASSERT_FALSE(cbm_suppress_weak_import_bound_call(false, true, "unique_name"));
+    ASSERT_FALSE(cbm_suppress_weak_import_bound_call(true, true, "import_map"));
+    ASSERT_FALSE(cbm_suppress_weak_import_bound_call(true, true, "same_module"));
+    ASSERT_FALSE(cbm_suppress_weak_import_bound_call(true, true, "lsp_py_method"));
+    ASSERT_FALSE(cbm_suppress_weak_import_bound_call(true, true, NULL));
+    PASS();
+}
+
+/* #66 item 1: the module chain a Python import path spells before a name. */
+TEST(python_import_path_matches_qn_ordered_chain) {
+    ASSERT_FALSE(cbm_python_import_path_matches_qn("unittest.mock.patch", "patch",
+                                                   "proj.app.views.PkgConfigView.patch"));
+    ASSERT_TRUE(cbm_python_import_path_matches_qn("unittest.mock.patch", "patch",
+                                                  "proj.vendor.unittest.mock.patch"));
+    /* src/ layout: the chain is a subsequence, not a prefix. */
+    ASSERT_TRUE(cbm_python_import_path_matches_qn("template_tests.utils.setup", "setup",
+                                                  "proj.tests.template_tests.utils.setup"));
+    /* Order matters. */
+    ASSERT_FALSE(cbm_python_import_path_matches_qn("a.b.f", "f", "proj.b.a.f"));
+    /* No chain before the name, relative dots and aliases ignored. */
+    ASSERT_TRUE(cbm_python_import_path_matches_qn("json", "json", "proj.x.json"));
+    ASSERT_TRUE(cbm_python_import_path_matches_qn("..views.rel", "rel", "proj.app.views.rel"));
+    ASSERT_FALSE(cbm_python_import_path_matches_qn("..views.rel", "rel", "proj.app.models.rel"));
+    ASSERT_TRUE(cbm_python_import_path_matches_qn("a.b as c", "b", "proj.a.b"));
+    /* An enclosing segment as the name: only the segments before it count. */
+    ASSERT_TRUE(cbm_python_import_path_matches_qn("unittest.mock.patch", "mock",
+                                                  "proj.unittest.mock"));
+    ASSERT_TRUE(cbm_python_import_path_matches_qn(NULL, "x", "proj.x"));
+    PASS();
+}
+
+/* #66 item 1: when does a Python import binding contradict a resolved target? */
+TEST(python_import_binding_contradicts_only_foreign_chains) {
+    CBMImport items[] = {
+        {.local_name = "patch", .module_path = "unittest.mock.patch"},
+        {.local_name = "f", .module_path = "pkg.f"},
+        {.local_name = "h", .module_path = "app.util.helper"},  /* from-import as h */
+        {.local_name = "rel", .module_path = ".views.rel"},
+        {.local_name = "mock", .module_path = "unittest.mock"}, /* from unittest import mock */
+        {.local_name = "Author", .module_path = ".models.Author"},
+        {.local_name = "copy", .module_path = "copy"},     /* import copy */
+        {.local_name = "path", .module_path = "os.path"},  /* import os.path */
+        {.local_name = "np", .module_path = "numpy"},      /* import numpy as np */
+    };
+    CBMImportArray imps = {.items = items, .count = 9, .cap = 9};
+    /* `import copy`: the callee spells the chain `copy`, absent from the target. */
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(
+        &imps, "copy.copy", "proj.app.views.PkgConfigView.copy", NULL, 0));
+    /* Member call through an external module import. */
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(
+        &imps, "mock.patch", "proj.views.generic.RedirectView.patch", NULL, 0));
+    /* A member reached THROUGH an imported class may live on any type: only
+     * the import's own chain (`models`) is compared, so the call stays. */
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(
+        &imps, "Author.objects.create", "proj.db.models.query.QuerySet.create", NULL, 0));
+    /* The report: external patch must not be a project REST handler. */
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(
+        &imps, "patch", "proj.app.views.PkgConfigView.patch", NULL, 0));
+    /* Re-export / src layout: the chain `pkg` is present → keep. */
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(&imps, "f", "proj.src.pkg.core.f", NULL, 0));
+    /* Aliased from-import: consistent target kept, foreign target dropped. */
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(&imps, "h", "proj.app.util.helper", NULL, 0));
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(&imps, "h", "proj.other.helper", NULL, 0));
+    /* Relative import: leading dots carry no segment; `views` must appear. */
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(&imps, "rel", "proj.app.views.rel", NULL, 0));
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(&imps, "rel", "proj.app.models.rel", NULL, 0));
+    /* `import os.path` binds `os`: the callee's own path is the chain. */
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(
+        &imps, "os.path.join", "proj.templatetags.filters.join", NULL, 0));
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(
+        &imps, "os.path.join", "proj.vendor.os.path.join", NULL, 0));
+    /* `import numpy as np`: the chain is numpy + the callee after its root. */
+    ASSERT_TRUE(cbm_python_import_binding_contradicts(&imps, "np.array", "proj.utils.array", NULL, 0));
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(
+        &imps, "np.array", "proj.third_party.numpy.array", NULL, 0));
+    /* A materialized (project) import is never judged. */
+    const char *keys[] = {"patch"};
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(
+        &imps, "patch", "proj.app.views.PkgConfigView.patch", keys, 1));
+    /* Not import-bound → never a contradiction (the recall pin). */
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(&imps, "helper", "proj.x.helper", NULL, 0));
+    ASSERT_FALSE(cbm_python_import_binding_contradicts(NULL, "patch", "proj.x.patch", NULL, 0));
+    PASS();
+}
+
 TEST(weak_call_guards_share_one_drop_list) {
     /* The member guard and the local-binding guard must agree on what "weak"
      * means. They share a single static predicate for exactly this reason; if
@@ -1043,6 +1137,9 @@ SUITE(registry) {
     RUN_TEST(dynamic_suppress_keeps_high_confidence_and_non_methods);
     RUN_TEST(local_binding_suppress_drops_weak_shadowed_bare_calls);
     RUN_TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies);
+    RUN_TEST(import_binding_suppress_drops_only_weak_contradicted_calls);
+    RUN_TEST(python_import_path_matches_qn_ordered_chain);
+    RUN_TEST(python_import_binding_contradicts_only_foreign_chains);
     RUN_TEST(weak_call_guards_share_one_drop_list);
     RUN_TEST(resolve_import_map_aliased_from_import);
 }

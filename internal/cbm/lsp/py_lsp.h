@@ -56,7 +56,15 @@ typedef struct {
     // caller QNs.
     const char *enclosing_func_qn;
     const char *enclosing_class_qn;
-    const char *module_qn;
+    const char *module_qn;      // Python symbol scope (a package's .__init__ omitted)
+    const char *file_module_qn; // raw file identity: top-level caller, project root
+    // Active class-body execution (#66 item 5). A class frame is not an
+    // enclosing scope for anything nested in it: nested class bodies and
+    // comprehensions chain to class_body_outer_scope. A class with no graph
+    // QN (local to a function) has class_body_qn NULL.
+    CBMScope *class_body_outer_scope;
+    const char *class_body_qn;
+    bool class_body_in_comprehension; // keep the enclosing comprehension frame
 
     // Output: resolved calls accumulate here.
     CBMResolvedCallArray *resolved_calls;

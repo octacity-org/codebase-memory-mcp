@@ -2430,6 +2430,18 @@ fn isUrlOrTopicArg(u: CStr, svc: c.cbm_svc_kind_t) bool {
 }
 
 /// Resolve calls for one file and emit CALLS/HTTP_CALLS/ASYNC_CALLS edges.
+/// The module QN a file's registry resolutions run in. For a Python package
+/// file that is the package QN (`proj.pkg`), not the file identity
+/// (`proj.pkg.__init__`): its symbols are `proj.pkg.X`, so same_module and
+/// base-class lookups (`"<module>.<name>"`) would otherwise build phantom
+/// QNs (#66 item 4). The per-file registry resolve cache sees this effective
+/// scope because it is fixed for the file. Caller frees.
+fn resolveModuleQn(project_name: CStr, rel: CStr, lang: Language) MutStr {
+    const qn: MutStr = c.cbm_pipeline_fqn_module_dir(project_name, rel, ppModuleIsDir(lang));
+    if (qn != null and lang == c.CBM_LANG_PYTHON) qn[c.cbm_fqn_symbol_scope_len(qn)] = 0;
+    return qn;
+}
+
 fn resolveFileCalls(
     rc: *ResolveCtx,
     ws: *ResolveWorkerState,
@@ -2599,7 +2611,14 @@ fn resolveFileCalls(
         const drop_plain_call =
             c.cbm_suppress_weak_member_match(suppress_weak_member, call.is_method, res.strategy) or
             c.cbm_suppress_zig_qualified_member(lang == c.CBM_LANG_ZIG, call.is_method, res.strategy) or
-            c.cbm_suppress_weak_local_binding_call(suppress_weak_local_binding, call.callee_is_locally_bound, res.strategy);
+            c.cbm_suppress_weak_local_binding_call(suppress_weak_local_binding, call.callee_is_locally_bound, res.strategy) or
+            // Import-binding suppression (#66 item 1): an external
+            // `from m import f` binds `f` for the whole module, so a weak
+            // short-name match onto a project `X.f` outside m is fabricated.
+            // Python-only: the import paths are module chains.
+            (lang == c.CBM_LANG_PYTHON and
+                c.cbm_suppress_weak_import_bound_call(true, true, res.strategy) and
+                c.cbm_python_import_binding_contradicts(&result.imports, call.callee_name, res.qualified_name, imp_keys, imp_count));
 
         // First: a call on an axios.create() instance (#1916) — decided by the
         // receiver's binding, before the #523 spelling check and the
@@ -3209,7 +3228,7 @@ fn resolveWorker(worker_id: c_int, ctx_ptr: ?*anyopaque) callconv(.c) void {
         // 98.7% hot spot in resolve_file_calls (881 of 893s CPU).
         c.cbm_registry_resolve_cache_begin(result.calls.count + result.usages.count + 64);
 
-        const module_qn: MutStr = c.cbm_pipeline_fqn_module_dir(rc.project_name, rel, ppModuleIsDir(lang));
+        const module_qn: MutStr = resolveModuleQn(rc.project_name, rel, lang);
 
         // ── Cross-file LSP (FUSED) ─────────────────────────────
         // Runs BEFORE resolve_file_calls so its additions to
@@ -3647,7 +3666,7 @@ pub export fn cbm_parallel_resolve_calls(ctx_c: ?*Ctx, files: [*c]const FileInfo
             var imp_vals: StrList = null;
             var imp_count: c_int = 0;
             _ = buildImportMap(ctx.gbuf, ctx.project_name, fi.rel_path, &imp_keys, &imp_vals, &imp_count);
-            const module_qn: MutStr = c.cbm_pipeline_fqn_module_dir(ctx.project_name, fi.rel_path, ppModuleIsDir(fi.language));
+            const module_qn: MutStr = resolveModuleQn(ctx.project_name, fi.rel_path, fi.language);
             resolveFileCalls(&rc, &ws, result, fi.rel_path, module_qn, imp_keys, imp_vals, imp_count, fi.language);
             if (fi.language == c.CBM_LANG_PYTHON) {
                 resolveFileFastapiDepends(&rc, &ws, result, fi.path, module_qn, imp_keys, imp_vals, imp_count);

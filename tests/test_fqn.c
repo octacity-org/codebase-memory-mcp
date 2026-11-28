@@ -7,6 +7,7 @@
 #include "test_framework.h"
 #include "../src/pipeline/pipeline.h"
 #include "../src/foundation/str_util.h"
+#include "helpers.h" /* cbm_fqn_symbol_scope_len (#66 item 4) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -680,7 +681,20 @@ TEST(project_name_length_capped_issue624) {
  * Suite
  * ================================================================ */
 
+/* #66 item 4: a package's symbol scope omits only a trailing ".__init__". */
+TEST(fqn_python_symbol_scope_len) {
+    ASSERT_EQ(cbm_fqn_symbol_scope_len("proj.pkg.__init__"), strlen("proj.pkg"));
+    ASSERT_EQ(cbm_fqn_symbol_scope_len("proj.pkg.mod"), strlen("proj.pkg.mod"));
+    ASSERT_EQ(cbm_fqn_symbol_scope_len("proj.__init__.mod"), strlen("proj.__init__.mod"));
+    ASSERT_EQ(cbm_fqn_symbol_scope_len("__init__"), strlen("__init__"));
+    ASSERT_EQ(cbm_fqn_symbol_scope_len(".__init__"), strlen(".__init__"));
+    ASSERT_EQ(cbm_fqn_symbol_scope_len("proj.my__init__"), strlen("proj.my__init__"));
+    ASSERT_EQ(cbm_fqn_symbol_scope_len(NULL), 0);
+    PASS();
+}
+
 SUITE(fqn) {
+    RUN_TEST(fqn_python_symbol_scope_len);
     /* fqn_compute: basic extensions */
     RUN_TEST(fqn_compute_basic_go);
     RUN_TEST(fqn_compute_basic_py);

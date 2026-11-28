@@ -1967,6 +1967,420 @@ static int inbound_calls_to_qn(cbm_store_t *s, const char *project, const char *
     return ec;
 }
 
+/* #66 item 3 (upstream 2525): a top-level Python call joins its exact LSP
+ * resolution. Extraction names the caller by the Module QN; the LSP used to
+ * name it "<module>.__module__", so the exact join missed and the edge fell
+ * back to a name heuristic. Each edge must come from the Module node and
+ * carry an lsp_* strategy, on the sequential and the parallel path. */
+static int python_module_callers_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_py_modcall_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "helpers.py",
+                    "def helper():\n"
+                    "    return 1\n"
+                    "class Service:\n"
+                    "    def run(self):\n"
+                    "        return 2\n");
+    write_temp_file(tmp, "app.py",
+                    "from helpers import helper, Service\n"
+                    "def local_helper():\n"
+                    "    return 3\n"
+                    "def control():\n"
+                    "    helper()\n"
+                    "helper()\n"
+                    "module_service = Service()\n"
+                    "module_service.run()\n"
+                    "local_helper()\n");
+    write_temp_file(tmp, "pkg/__init__.py",
+                    "from helpers import helper\n"
+                    "PACKAGE_VALUE = helper()\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "module_pad_%02d.py", i);
+        write_temp_file(tmp, name, "padding = 0\n");
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", pad_files ? "4" : "1", 1);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, NULL, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    cbm_store_t *s = run_rc == 0 ? th_open_repo_store(tmp) : NULL;
+
+    static const struct {
+        const char *src;
+        const char *tgt;
+    } expected[] = {
+        {"app", "helpers.helper"},
+        {"app", "helpers.Service.run"},
+        {"app", "app.local_helper"},
+        {"app.control", "helpers.helper"},
+        {"pkg.__init__", "helpers.helper"},
+    };
+    bool ok = s != NULL && project != NULL;
+    for (size_t i = 0; ok && i < sizeof(expected) / sizeof(expected[0]); i++) {
+        int lsp = 0;
+        int n = calls_between_qns(s, project, expected[i].src, expected[i].tgt,
+                                  "\"strategy\":\"lsp_", &lsp);
+        if (n != 1 || lsp != 1) {
+            printf("  %s -> %s: %d CALLS, %d lsp_*\n", expected[i].src, expected[i].tgt, n,
+                   lsp);
+            ok = false;
+        }
+    }
+    /* No phantom "__module__" owner node appears. */
+    const char *phantoms[] = {"app.__module__", "pkg.__init__.__module__"};
+    for (int i = 0; ok && i < 2; i++) {
+        char qn[512];
+        snprintf(qn, sizeof(qn), "%s.%s", project, phantoms[i]);
+        cbm_node_t node = {0};
+        ok = cbm_store_find_node_by_qn(s, project, qn, &node) == CBM_STORE_NOT_FOUND;
+        cbm_node_free_fields(&node);
+    }
+
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* #66 item 2 (upstream 2498): typed instance fields of a Python class
+ * imported from another file. `self.x = <annotated __init__ param>`,
+ * `self.x: T = ...` and a class-level `x: T` each give an LSP CALLS edge to
+ * the field type's method; an unannotated `self.x = make()` stays unresolved.
+ * mode 0: sequential; 1: parallel; 2: parallel with every result spilled
+ * and reloaded (F1), so field_types must survive the spill codec. */
+static int python_crossfile_typed_field_case(int mode) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_py_fields_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "contracts.py",
+                    "class Contract:\n"
+                    "    def process_batch(self) -> None:\n"
+                    "        ...\n");
+    write_temp_file(tmp, "trainer.py",
+                    "from contracts import Contract\n\n"
+                    "def make():\n"
+                    "    return None\n\n"
+                    "class Trainer:\n"
+                    "    engine: Contract\n\n"
+                    "    def __init__(self, strategies: Contract) -> None:\n"
+                    "        self.strategies = strategies\n"
+                    "        self.typed: Contract = strategies\n"
+                    "        self.plain = make()\n");
+    write_temp_file(tmp, "loop.py",
+                    "from trainer import Trainer\n\n"
+                    "def run(trainer: Trainer) -> None:\n"
+                    "    strategies = trainer.strategies\n"
+                    "    strategies.process_batch()\n\n"
+                    "def run_typed(trainer: Trainer) -> None:\n"
+                    "    trainer.typed.process_batch()\n\n"
+                    "def run_classlevel(trainer: Trainer) -> None:\n"
+                    "    trainer.engine.process_batch()\n\n"
+                    "def run_untyped(trainer: Trainer) -> None:\n"
+                    "    trainer.plain.process_batch()\n");
+    for (int i = 0; mode > 0 && i < 52; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "field_pad_%02d.py", i);
+        write_temp_file(tmp, name, "field_padding = 0\n");
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", mode > 0 ? "4" : "1", 1);
+    cbm_parallel_force_spill_for_test(mode == 2 ? 1 : 0);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, NULL, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_parallel_force_spill_for_test(0);
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    cbm_store_t *s = run_rc == 0 ? th_open_repo_store(tmp) : NULL;
+    const char *frag = "\"strategy\":\"lsp_";
+    int alias_lsp = 0, typed_lsp = 0, class_lsp = 0, untyped_lsp = 0;
+    int alias_n = -1, typed_n = -1, class_n = -1, untyped_n = -1;
+    if (s && project) {
+        alias_n = calls_between_qns(s, project, "loop.run", "contracts.Contract.process_batch",
+                                    frag, &alias_lsp);
+        typed_n = calls_between_qns(s, project, "loop.run_typed",
+                                    "contracts.Contract.process_batch", frag, &typed_lsp);
+        class_n = calls_between_qns(s, project, "loop.run_classlevel",
+                                    "contracts.Contract.process_batch", frag, &class_lsp);
+        untyped_n = calls_between_qns(s, project, "loop.run_untyped",
+                                      "contracts.Contract.process_batch", frag, &untyped_lsp);
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    if (alias_lsp != 1 || typed_lsp != 1 || class_lsp != 1 || untyped_lsp != 0) {
+        printf("  [mode %d] lsp CALLS alias=%d/%d typed=%d/%d class=%d/%d untyped=%d/%d\n", mode,
+               alias_lsp, alias_n, typed_lsp, typed_n, class_lsp, class_n, untyped_lsp,
+               untyped_n);
+    }
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(alias_lsp, 1);   /* self.x = <annotated __init__ parameter> */
+    ASSERT_EQ(typed_lsp, 1);   /* self.x: T = ... */
+    ASSERT_EQ(class_lsp, 1);   /* class-level x: T */
+    ASSERT_EQ(untyped_lsp, 0); /* control: no annotation, no guess */
+    PASS();
+}
+
+TEST(pipeline_python_crossfile_typed_field_sequential) {
+    return python_crossfile_typed_field_case(0);
+}
+
+TEST(pipeline_python_crossfile_typed_field_parallel) {
+    return python_crossfile_typed_field_case(1);
+}
+
+TEST(pipeline_python_crossfile_typed_field_spilled) {
+    return python_crossfile_typed_field_case(2);
+}
+
+/* Edges of `type` from project QN suffix src to project QN suffix tgt. */
+static int edges_between_qns(cbm_store_t *s, const char *project, const char *src,
+                             const char *tgt, const char *type, char *strategy,
+                             size_t strategy_sz) {
+    char sq[512];
+    char tq[512];
+    snprintf(sq, sizeof(sq), "%s.%s", project, src);
+    snprintf(tq, sizeof(tq), "%s.%s", project, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    int n = 0;
+    if (strategy && strategy_sz) {
+        strategy[0] = '\0';
+    }
+    if (cbm_store_find_node_by_qn(s, project, sq, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, project, tq, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &ec);
+        for (int i = 0; i < ec; i++) {
+            if (edges[i].target_id != b.id) {
+                continue;
+            }
+            n++;
+            const char *p = edges[i].properties_json
+                                ? strstr(edges[i].properties_json, "\"strategy\":\"")
+                                : NULL;
+            if (p && strategy && strategy_sz) {
+                p += strlen("\"strategy\":\"");
+                size_t k = 0;
+                while (p[k] && p[k] != '"' && k + 1 < strategy_sz) {
+                    strategy[k] = p[k];
+                    k++;
+                }
+                strategy[k] = '\0';
+            }
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return n;
+}
+
+/* #66 item 4 (upstream 2528): classes and functions in pkg/__init__.py are
+ * `proj.pkg.X`, but resolution used the file identity `proj.pkg.__init__` as
+ * their scope: a same-file call could not resolve same_module, and a base
+ * class resolved by name to a same-named class in another module. A decoy
+ * `helper` and `Base` in other/ make a name-only guess visible. */
+static int python_package_scope_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_py_pkgscope_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "pkg/__init__.py",
+                    "class Base:\n"
+                    "    def ping(self):\n"
+                    "        return 1\n"
+                    "class Child(Base):\n"
+                    "    pass\n"
+                    "def helper():\n"
+                    "    return 2\n"
+                    "def caller():\n"
+                    "    return helper()\n");
+    write_temp_file(tmp, "other/base.py",
+                    "class Base:\n"
+                    "    def ping(self):\n"
+                    "        return 3\n"
+                    "def helper():\n"
+                    "    return 4\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "scope_pad_%02d.py", i);
+        write_temp_file(tmp, name, "padding = 0\n");
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", pad_files ? "4" : "1", 1);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, NULL, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    cbm_store_t *s = run_rc == 0 ? th_open_repo_store(tmp) : NULL;
+    char strategy[64] = "";
+    int good_call = -1, bad_call = -1, good_base = -1, bad_base = -1;
+    if (s && project) {
+        good_call = edges_between_qns(s, project, "pkg.caller", "pkg.helper", "CALLS", strategy,
+                                      sizeof(strategy));
+        bad_call = edges_between_qns(s, project, "pkg.caller", "other.base.helper", "CALLS", NULL,
+                                     0);
+        good_base =
+            edges_between_qns(s, project, "pkg.Child", "pkg.Base", "INHERITS", NULL, 0);
+        bad_base =
+            edges_between_qns(s, project, "pkg.Child", "other.base.Base", "INHERITS", NULL, 0);
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    bool strong = strcmp(strategy, "same_module") == 0 || strncmp(strategy, "lsp_", 4) == 0;
+    if (good_call != 1 || bad_call != 0 || !strong || good_base != 1 || bad_base != 0) {
+        printf("  [pad %d] caller->helper %d (%s), ->decoy %d; Child->Base %d, ->decoy %d\n",
+               pad_files, good_call, strategy, bad_call, good_base, bad_base);
+    }
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(good_call, 1);
+    ASSERT_TRUE(strong);
+    ASSERT_EQ(bad_call, 0);
+    ASSERT_EQ(good_base, 1);
+    ASSERT_EQ(bad_base, 0);
+    PASS();
+}
+
+TEST(pipeline_python_package_scope_sequential) {
+    return python_package_scope_case(0);
+}
+
+TEST(pipeline_python_package_scope_parallel) {
+    return python_package_scope_case(52);
+}
+
+/* #66 item 5 (upstream 2529): calls in a decorator argument, a class base
+ * and a class-body assignment get LSP-resolved CALLS edges from the
+ * extracted caller (the Module at module level, the function for a class
+ * local to it), on the sequential and the parallel path. */
+static int python_class_body_calls_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_py_clsbody_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "lib.py",
+                    "def compute():\n"
+                    "    return 1\n"
+                    "def make_base():\n"
+                    "    return object\n"
+                    "def route(path):\n"
+                    "    def wrap(f):\n"
+                    "        return f\n"
+                    "    return wrap\n");
+    write_temp_file(tmp, "app.py",
+                    "from lib import compute, make_base, route\n"
+                    "@route(\"/x\")\n"
+                    "def handler():\n"
+                    "    return 3\n"
+                    "class A(make_base()):\n"
+                    "    x = compute()\n"
+                    "def outer():\n"
+                    "    class Local:\n"
+                    "        z = compute()\n"
+                    "    return Local\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "clsbody_pad_%02d.py", i);
+        write_temp_file(tmp, name, "padding = 0\n");
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", pad_files ? "4" : "1", 1);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, NULL, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    cbm_store_t *s = run_rc == 0 ? th_open_repo_store(tmp) : NULL;
+    static const struct {
+        const char *src;
+        const char *tgt;
+    } expected[] = {
+        {"app", "lib.route"},
+        {"app", "lib.make_base"},
+        {"app", "lib.compute"},
+        {"app.outer", "lib.compute"},
+    };
+    bool ok = s != NULL && project != NULL;
+    for (size_t i = 0; ok && i < sizeof(expected) / sizeof(expected[0]); i++) {
+        int lsp = 0;
+        int n = calls_between_qns(s, project, expected[i].src, expected[i].tgt,
+                                  "\"strategy\":\"lsp_", &lsp);
+        if (n != 1 || lsp != 1) {
+            printf("  [pad %d] %s -> %s: %d CALLS, %d lsp_*\n", pad_files, expected[i].src,
+                   expected[i].tgt, n, lsp);
+            ok = false;
+        }
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(pipeline_python_class_body_calls_sequential) {
+    return python_class_body_calls_case(0);
+}
+
+TEST(pipeline_python_class_body_calls_parallel) {
+    return python_class_body_calls_case(52);
+}
+
+TEST(pipeline_python_module_callers_sequential) {
+    return python_module_callers_case(0);
+}
+
+TEST(pipeline_python_module_callers_parallel) {
+    return python_module_callers_case(52);
+}
+
 /* Zig member calls bind by the receiver's inferred type, across files and
  * relative `@import` paths, with and without filler files. The same-named
  * deinit() calls in run() reach their own targets; tmp.cleanup() on a std
@@ -11333,6 +11747,9 @@ static const struct {
     {CBM_LANG_RUST, "core/src/lib.rs",
      "use std::fmt;\npub struct P { x: i32 }\npub trait Shape { fn area(&self) -> f64; }\n"
      "impl Shape for P { fn area(&self) -> f64 { helper(self.x) as f64 } }\n"},
+    {CBM_LANG_PYTHON, "app/service.py",
+     "class Repo:\n    client: HttpClient\n\n    def __init__(self, store: Store):\n"
+     "        self.store = store\n        self.cache: Cache = make()\n"},
     {CBM_LANG_YAML, "deploy/app.yaml",
      "service:\n  push_endpoint: https://api.example.com/hook\n  topic: orders\n"},
 };
@@ -11363,9 +11780,11 @@ TEST(result_spill_round_trip_is_byte_identical) {
     int imports = 0;
     int usages = 0;
     int string_refs = 0;
+    int field_types = 0;
     for (int i = 0; i < SPILL_SOURCE_COUNT; i++) {
         CBMFileResult *r = spill_extract(i);
         ASSERT_NOT_NULL(r);
+        field_types += r->field_types.count;
         defs += r->defs.count;
         calls += r->calls.count;
         imports += r->imports.count;
@@ -11383,7 +11802,15 @@ TEST(result_spill_round_trip_is_byte_identical) {
                       (r->defs.count == 0 || strcmp(d->defs.items[0].qualified_name,
                                                     r->defs.items[0].qualified_name) == 0) &&
                       (r->module_qn == NULL) == (d->module_qn == NULL) &&
-                      (!r->module_qn || strcmp(r->module_qn, d->module_qn) == 0);
+                      (!r->module_qn || strcmp(r->module_qn, d->module_qn) == 0) &&
+                      d->field_types.count == r->field_types.count;
+        for (int f = 0; fields && f < r->field_types.count; f++) {
+            const CBMFieldType *a = &r->field_types.items[f];
+            const CBMFieldType *z = &d->field_types.items[f];
+            fields = strcmp(a->class_qn, z->class_qn) == 0 &&
+                     strcmp(a->field_name, z->field_name) == 0 &&
+                     strcmp(a->type_text, z->type_text) == 0;
+        }
         free(e1);
         free(e2);
         cbm_free_result(d);
@@ -11398,6 +11825,7 @@ TEST(result_spill_round_trip_is_byte_identical) {
     ASSERT_GT(defs, 0);
     ASSERT_GT(calls, 0);
     ASSERT_GT(imports, 0);
+    ASSERT_EQ(field_types, 3); /* client, store, cache (#66 item 2) */
     ASSERT_GT(usages, 0);
     ASSERT_GT(string_refs, 0);
     PASS();
@@ -12217,6 +12645,15 @@ TEST(pipeline_cpp_overloads_are_listed_as_variants_c1) {
 }
 
 SUITE(pipeline) {
+    RUN_TEST(pipeline_python_module_callers_sequential);
+    RUN_TEST(pipeline_python_module_callers_parallel);
+    RUN_TEST(pipeline_python_crossfile_typed_field_sequential);
+    RUN_TEST(pipeline_python_crossfile_typed_field_parallel);
+    RUN_TEST(pipeline_python_crossfile_typed_field_spilled);
+    RUN_TEST(pipeline_python_package_scope_sequential);
+    RUN_TEST(pipeline_python_package_scope_parallel);
+    RUN_TEST(pipeline_python_class_body_calls_sequential);
+    RUN_TEST(pipeline_python_class_body_calls_parallel);
     RUN_TEST(pipeline_issue54_c_file_memo_failure_one_worker);
     RUN_TEST(pipeline_issue54_c_file_memo_failure_parallel);
     RUN_TEST(pipeline_issue54_c_cross_memo_failure_one_worker);

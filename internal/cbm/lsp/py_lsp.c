@@ -142,6 +142,8 @@ static void py_resolve_calls_in(PyLSPContext *ctx, TSNode node) {
 static const CBMType *py_eval_expr_type(PyLSPContext *ctx, TSNode node);
 static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node);
 static void py_process_statement(PyLSPContext *ctx, TSNode node);
+static void py_exec_class_definition(PyLSPContext *ctx, TSNode class_node);
+static void py_resolve_class_comprehension(PyLSPContext *ctx, TSNode node);
 static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const char *type_qn,
                                                     const char *member_name);
 static void py_emit_resolved_call(PyLSPContext *ctx, const char *callee_qn, const char *strategy,
@@ -184,6 +186,17 @@ static void py_scope_restore(PyLSPContext *ctx, CBMScope *saved) {
     ctx->current_scope = saved;
 }
 
+/* The Python symbol scope of `module_qn` (#66 item 4): `module_qn` itself, or
+ * an arena copy without its trailing ".__init__". NULL only when that copy
+ * cannot be allocated; a package is never walked with its file identity as
+ * the symbol scope as an out-of-memory fallback. */
+static const char *py_symbol_scope(CBMArena *arena, const char *module_qn) {
+    size_t len = cbm_fqn_symbol_scope_len(module_qn);
+    if (!module_qn || module_qn[len] == '\0')
+        return module_qn;
+    return cbm_arena_strndup(arena, module_qn, len);
+}
+
 void py_lsp_init(PyLSPContext *ctx, CBMArena *arena, const char *source, int source_len,
                  const CBMTypeRegistry *registry, const char *module_qn,
                  CBMResolvedCallArray *out) {
@@ -200,7 +213,10 @@ void py_lsp_init(PyLSPContext *ctx, CBMArena *arena, const char *source, int sou
     ctx->source = source;
     ctx->source_len = source_len;
     ctx->registry = registry;
-    ctx->module_qn = module_qn;
+    ctx->file_module_qn = module_qn;
+    ctx->module_qn = py_symbol_scope(arena, module_qn);
+    if (module_qn && !ctx->module_qn)
+        ctx->eval_failure = CBM_LSP_MEMO_FAILED; /* allocation failure: walk incomplete */
     ctx->resolved_calls = out;
     ctx->current_scope = cbm_scope_push(arena, NULL);
     const char *dbg = getenv("CBM_LSP_DEBUG");
@@ -1918,13 +1934,16 @@ static void py_process_statement(PyLSPContext *ctx, TSNode node) {
             char *name = py_node_text(ctx, left);
             if (name) {
                 py_scope_bind(ctx, name, rhs_type);
+                // Class attributes must not replace file-wide dispatch entries.
                 // Lambda registry: `fn = lambda x: ...`.
-                if (!ts_node_is_null(right) && strcmp(ts_node_type(right), "lambda") == 0) {
+                if (!ctx->class_body_outer_scope && !ts_node_is_null(right) &&
+                    strcmp(ts_node_type(right), "lambda") == 0) {
                     py_register_lambda(ctx, name, right);
                 }
                 // Dict literal dispatch table: `funcs = {"a": foo, "b": bar}`
                 // with all values being known function QNs.
-                if (!ts_node_is_null(right) && strcmp(ts_node_type(right), "dictionary") == 0) {
+                if (!ctx->class_body_outer_scope && !ts_node_is_null(right) &&
+                    strcmp(ts_node_type(right), "dictionary") == 0) {
                     py_register_dict_literal(ctx, name, right);
                 }
             }
@@ -2131,7 +2150,11 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
         // Walk the lambda body for any nested call sites with the params
         // bound to the call's arg types. Resolved calls get caller_qn
         // set to a synthetic <lambda> child of the enclosing function.
-        TSNode lambda_node = py_lookup_lambda(ctx, fname);
+        /* Lambda entries carry no lexical frame. During class execution,
+         * leave lambda replay unresolved instead of bypassing a class-local
+         * shadow or running the lambda against class locals. */
+        TSNode lambda_node =
+            ctx->class_body_outer_scope ? (TSNode){0} : py_lookup_lambda(ctx, fname);
         if (!ts_node_is_null(lambda_node)) {
             TSNode params = ts_node_child_by_field_name(lambda_node, "parameters", 10);
             TSNode body = ts_node_child_by_field_name(lambda_node, "body", 4);
@@ -2205,7 +2228,7 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
 
     // Subscript-as-call: `funcs["a"]()` where funcs is a registered
     // dict-literal dispatch table.
-    if (strcmp(fk, "subscript") == 0) {
+    if (!ctx->class_body_outer_scope && strcmp(fk, "subscript") == 0) {
         TSNode container = ts_node_child_by_field_name(fn, "value", 5);
         TSNode key = ts_node_child_by_field_name(fn, "subscript", 9);
         if (!ts_node_is_null(container) && !ts_node_is_null(key) &&
@@ -2304,17 +2327,18 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
             // segment) and look up "<root>.<mod>". A genuinely-external module
             // (requests, os) has no such project def, so it correctly stays
             // lsp_module_attr_unresolved.
-            if (mod && ctx->module_qn) {
-                const char *last_dot = strrchr(ctx->module_qn, '.');
-                if (last_dot && last_dot > ctx->module_qn) {
-                    size_t root_len = (size_t)(last_dot - ctx->module_qn);
+            if (mod && ctx->file_module_qn) {
+                const char *last_dot = strrchr(ctx->file_module_qn, '.');
+                if (last_dot && last_dot > ctx->file_module_qn) {
+                    size_t root_len = (size_t)(last_dot - ctx->file_module_qn);
                     // Skip if mod is already rooted under the project to avoid
                     // "<root>.<root>.mod".
-                    if (!(strncmp(mod, ctx->module_qn, root_len) == 0 && mod[root_len] == '.')) {
+                    if (!(strncmp(mod, ctx->file_module_qn, root_len) == 0 &&
+                          mod[root_len] == '.')) {
                         char *qual_mod = (char *)cbm_arena_alloc(ctx->arena, root_len + 1 +
                                                                                 strlen(mod) + 1);
                         if (qual_mod) {
-                            memcpy(qual_mod, ctx->module_qn, root_len);
+                            memcpy(qual_mod, ctx->file_module_qn, root_len);
                             qual_mod[root_len] = '.';
                             strcpy(qual_mod + root_len + 1, mod);
                             const CBMRegisteredFunc *qf =
@@ -2947,6 +2971,10 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
     // iterable's element type, then walk inner expressions.
     if (strcmp(k, "list_comprehension") == 0 || strcmp(k, "dictionary_comprehension") == 0 ||
         strcmp(k, "set_comprehension") == 0 || strcmp(k, "generator_expression") == 0) {
+        if (ctx->class_body_outer_scope) {
+            py_resolve_class_comprehension(ctx, node);
+            return;
+        }
         CBMScope *saved = ctx->current_scope;
         ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
         uint32_t cnc = ts_node_named_child_count(node);
@@ -2979,15 +3007,21 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
     // Recurse: children. We don't push scope for control-flow blocks
     // here (Python scoping is function-level apart from comprehension /
     // lambda / class), but we do for nested function / class / lambda.
-    if (strcmp(k, "function_definition") == 0 || strcmp(k, "class_definition") == 0 ||
-        strcmp(k, "lambda") == 0) {
+    if (strcmp(k, "function_definition") == 0 || strcmp(k, "lambda") == 0) {
         // These are processed by the top-level pass; skip recursion to
         // avoid double-walking their bodies.
         return;
     }
 
+    // A class statement executes where it stands: its bases and body run now
+    // (#66 item 5); its method bodies are resolved later by py_process_class.
+    if (strcmp(k, "class_definition") == 0) {
+        py_exec_class_definition(ctx, node);
+        return;
+    }
+
     PyKids nk = py_kids(ctx->arena, node);
-    for (uint32_t i = 0; i < nk.n; i++) {
+    for (uint32_t i = 0; i < nk.n && !ctx->eval_failure; i++) {
         py_resolve_calls_in(ctx, py_kid(&nk, i));
     }
 }
@@ -3600,6 +3634,179 @@ static bool py_is_init_method(PyLSPContext *ctx, TSNode func_node) {
     return nm && (strcmp(nm, "__init__") == 0 || strcmp(nm, "__post_init__") == 0);
 }
 
+/* ── Class-body and decorator calls (#66 item 5) ─────────────────── */
+
+/* A new class execution frame. It never falls back to its parent on
+ * allocation failure: body bindings would escape into the enclosing scope. */
+static CBMScope *py_class_frame_push(PyLSPContext *ctx, CBMScope *parent) {
+    CBMScope *frame = cbm_scope_push(ctx->arena, parent);
+    if (!frame || frame == parent) {
+        ctx->eval_failure = CBM_LSP_MEMO_FAILED;
+        return NULL;
+    }
+    return frame;
+}
+
+/* A comprehension in a class body evaluates its leftmost iterable in the
+ * class frame, but its own body scope skips class locals (it chains to the
+ * enclosing non-class scope, or to the surrounding comprehension). */
+static void py_resolve_class_comprehension(PyLSPContext *ctx, TSNode node) {
+    if (ctx->eval_failure)
+        return;
+    PyKids kids = py_kids(ctx->arena, node);
+    uint32_t first_for = kids.n;
+    TSNode first_right = {0};
+    for (uint32_t i = 0; i < kids.n; i++) {
+        TSNode child = py_kid(&kids, i);
+        if (strcmp(ts_node_type(child), "for_in_clause") == 0) {
+            first_for = i;
+            first_right = ts_node_child_by_field_name(child, "right", 5);
+            break;
+        }
+    }
+    if (first_for == kids.n)
+        return;
+    const CBMType *first_type = py_eval_expr_type(ctx, first_right);
+    py_resolve_calls_in(ctx, first_right);
+    if (ctx->eval_failure)
+        return;
+    const CBMType *first_elem = py_iterable_element_type(ctx, first_type);
+    CBMScope *saved_scope = ctx->current_scope;
+    bool saved_comprehension = ctx->class_body_in_comprehension;
+    CBMScope *parent = saved_comprehension ? saved_scope : ctx->class_body_outer_scope;
+    CBMScope *frame = py_class_frame_push(ctx, parent);
+    if (!frame)
+        return;
+    py_scope_restore(ctx, frame);
+    ctx->class_body_in_comprehension = true;
+    /* Clauses run before the body, although tree-sitter stores the body
+     * first. Each iterable/filter is walked once, before later bindings. */
+    for (uint32_t i = first_for; i < kids.n && !ctx->eval_failure; i++) {
+        TSNode child = py_kid(&kids, i);
+        if (strcmp(ts_node_type(child), "for_in_clause") == 0) {
+            TSNode left = ts_node_child_by_field_name(child, "left", 4);
+            const CBMType *elem = first_elem;
+            if (i != first_for) {
+                TSNode right = ts_node_child_by_field_name(child, "right", 5);
+                const CBMType *iter = py_eval_expr_type(ctx, right);
+                py_resolve_calls_in(ctx, right);
+                if (ctx->eval_failure)
+                    break;
+                elem = py_iterable_element_type(ctx, iter);
+            }
+            py_bind_for_target(ctx, left, elem);
+        } else {
+            py_resolve_calls_in(ctx, child);
+        }
+    }
+    for (uint32_t i = 0; i < first_for && !ctx->eval_failure; i++)
+        py_resolve_calls_in(ctx, py_kid(&kids, i));
+    ctx->class_body_in_comprehension = saved_comprehension;
+    py_scope_restore(ctx, saved_scope);
+}
+
+/* Decorator expressions of a decorated definition, in source order. They
+ * run in the scope enclosing the definition, before it is bound. A bare
+ * `@name` is no call and emits nothing; `@name(args)` is one. */
+static void py_resolve_decorators(PyLSPContext *ctx, TSNode decorated) {
+    if (!ctx || ctx->eval_failure)
+        return;
+    PyKids kids = py_kids(ctx->arena, decorated);
+    for (uint32_t i = 0; i < kids.n && !ctx->eval_failure; i++) {
+        TSNode child = py_kid(&kids, i);
+        if (strcmp(ts_node_type(child), "decorator") == 0)
+            py_resolve_calls_in(ctx, child);
+    }
+}
+
+/* Bind the name a class-body `def` / `class` statement defines in the class
+ * frame, so later body statements see it (and never a same-named module
+ * symbol). A nested class with a registered QN is that class; anything else
+ * is an UNKNOWN shadow, never a guess. */
+static void py_bind_class_body_def(PyLSPContext *ctx, TSNode stmt) {
+    if (ctx->eval_failure)
+        return;
+    TSNode def = stmt;
+    if (strcmp(ts_node_type(stmt), "decorated_definition") == 0) {
+        def = ts_node_child_by_field_name(stmt, "definition", 10);
+        if (ts_node_is_null(def))
+            return;
+    }
+    const char *kind = ts_node_type(def);
+    bool is_class = strcmp(kind, "class_definition") == 0;
+    if (!is_class && strcmp(kind, "function_definition") != 0)
+        return;
+    char *name = py_node_text(ctx, ts_node_child_by_field_name(def, "name", 4));
+    if (!name || !name[0])
+        return;
+    const CBMRegisteredType *type = NULL;
+    if (is_class && ctx->class_body_qn) {
+        const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->class_body_qn, name);
+        type = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
+    }
+    py_scope_bind(ctx, name,
+                  type ? cbm_type_named(ctx->arena, type->qualified_name) : cbm_type_unknown());
+}
+
+/* Execute a class statement where it stands: its bases in the enclosing
+ * scope, then its body statements in source order in a class frame. Calls
+ * keep the caller extraction gives them: the enclosing function, or the
+ * Module QN at module level (enclosing_func_qn is left unchanged).
+ *
+ * Scoping follows Python: a name bound earlier in the body is visible to
+ * later body statements (and to decorators of methods), but the class frame
+ * is not an enclosing scope for anything nested in it. Method bodies are not
+ * evaluated here: py_process_class resolves them against the module scope.
+ * A nested class body chains to the nearest enclosing non-class scope. */
+static void py_exec_class_definition(PyLSPContext *ctx, TSNode class_node) {
+    if (!ctx || ctx->eval_failure || ts_node_is_null(class_node))
+        return;
+    TSNode supers = ts_node_child_by_field_name(class_node, "superclasses", 12);
+    if (!ts_node_is_null(supers))
+        py_resolve_calls_in(ctx, supers);
+    TSNode body = ts_node_child_by_field_name(class_node, "body", 4);
+    if (ctx->eval_failure || ts_node_is_null(body))
+        return;
+
+    char *cname = py_node_text(ctx, ts_node_child_by_field_name(class_node, "name", 4));
+    const char *class_qn = NULL;
+    if (cname && cname[0]) {
+        if (ctx->class_body_outer_scope) {
+            class_qn = ctx->class_body_qn
+                           ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->class_body_qn, cname)
+                           : NULL;
+        } else if (ctx->module_qn && ctx->enclosing_func_qn && ctx->file_module_qn &&
+                   strcmp(ctx->enclosing_func_qn, ctx->file_module_qn) == 0) {
+            class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cname);
+        }
+    }
+
+    CBMScope *saved_scope = ctx->current_scope;
+    CBMScope *saved_outer = ctx->class_body_outer_scope;
+    const char *saved_qn = ctx->class_body_qn;
+    bool saved_comprehension = ctx->class_body_in_comprehension;
+    CBMScope *outer = saved_outer ? saved_outer : saved_scope;
+    CBMScope *frame = py_class_frame_push(ctx, outer);
+    if (!frame)
+        return;
+    py_scope_restore(ctx, frame);
+    ctx->class_body_outer_scope = outer;
+    ctx->class_body_qn = class_qn;
+    ctx->class_body_in_comprehension = false;
+
+    PyKids bk = py_kids(ctx->arena, body);
+    for (uint32_t i = 0; i < bk.n && !ctx->eval_failure; i++) {
+        TSNode stmt = py_kid(&bk, i);
+        py_resolve_calls_in(ctx, stmt);
+        py_bind_class_body_def(ctx, stmt);
+    }
+
+    ctx->class_body_outer_scope = saved_outer;
+    ctx->class_body_qn = saved_qn;
+    ctx->class_body_in_comprehension = saved_comprehension;
+    py_scope_restore(ctx, saved_scope);
+}
+
 static void py_process_class(PyLSPContext *ctx, TSNode class_node) {
     if (!ctx || ctx->eval_failure)
         return;
@@ -3694,6 +3901,10 @@ static void py_bind_module_classes(PyLSPContext *ctx) {
     const CBMRegisteredType *types = ctx->registry->types;
     int n = ctx->registry->type_count;
     size_t prefix_len = strlen(ctx->module_qn);
+    /* A package's symbol scope `proj.pkg` is also the prefix of its
+     * submodules' classes (`proj.pkg.sub.X`) and of nested classes: those are
+     * not package globals. */
+    bool package_scope = ctx->file_module_qn && strcmp(ctx->file_module_qn, ctx->module_qn) != 0;
     for (int i = 0; i < n; i++) {
         const char *qn = types[i].qualified_name;
         const char *sname = types[i].short_name;
@@ -3702,6 +3913,8 @@ static void py_bind_module_classes(PyLSPContext *ctx) {
         if (strncmp(qn, ctx->module_qn, prefix_len) != 0)
             continue;
         if (qn[prefix_len] != '.')
+            continue;
+        if (package_scope && strchr(qn + prefix_len + 1, '.'))
             continue;
         py_scope_bind(ctx, sname, cbm_type_named(ctx->arena, qn));
     }
@@ -3734,15 +3947,20 @@ void py_lsp_process_file(PyLSPContext *ctx, TSNode root) {
     }
     // Pass 2: top-level calls (rare) and nested definitions.
     const char *prev_func = ctx->enclosing_func_qn;
-    ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s.__module__", ctx->module_qn);
+    /* Extraction attributes top-level calls to the file's Module QN, so the
+     * LSP caller must be that same QN for the exact join to match. Copy it
+     * into the arena: cross-file callers may pass a temporary module_qn. */
+    ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s", ctx->file_module_qn);
     for (uint32_t i = 0; i < rk.n && !ctx->eval_failure; i++) {
         TSNode c = py_kid(&rk, i);
         const char *ck = ts_node_type(c);
         if (strcmp(ck, "function_definition") == 0) {
             py_process_function(ctx, c, NULL);
         } else if (strcmp(ck, "class_definition") == 0) {
+            py_exec_class_definition(ctx, c);
             py_process_class(ctx, c);
         } else if (strcmp(ck, "decorated_definition") == 0) {
+            py_resolve_decorators(ctx, c);
             TSNode def = ts_node_child_by_field_name(c, "definition", 10);
             if (ts_node_is_null(def))
                 continue;
@@ -3750,6 +3968,7 @@ void py_lsp_process_file(PyLSPContext *ctx, TSNode root) {
             if (strcmp(dk, "function_definition") == 0) {
                 py_process_function(ctx, def, NULL);
             } else if (strcmp(dk, "class_definition") == 0) {
+                py_exec_class_definition(ctx, def);
                 py_process_class(ctx, def);
             }
         } else if (strcmp(ck, "expression_statement") == 0) {
@@ -3967,7 +4186,11 @@ bool cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
     cbm_python_stdlib_register(&reg, arena);
 
-    const char *module_qn = result->module_qn;
+    const char *module_qn = py_symbol_scope(arena, result->module_qn);
+    if (result->module_qn && !module_qn) {
+        cbm_py_lsp_record_failure(result, CBM_LSP_MEMO_FAILED);
+        return false;
+    }
 
     // Register the file's own definitions so calls inside this file can
     // resolve via the registry.
@@ -3988,7 +4211,8 @@ bool cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     cbm_registry_finalize_into(&reg, &idx_arena);
 
     PyLSPContext ctx;
-    py_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, &result->resolved_calls);
+    py_lsp_init(&ctx, arena, source, source_len, &reg, result->module_qn,
+                &result->resolved_calls);
     py_lsp_test_fail_walk(&ctx, CBM_LSP_TEST_FILE_WALKS);
     /* Let the resolver inject synthetic syntactic calls for operator/subscript
      * dunder desugaring so those recovered calls reach the CALLS-edge pipeline. */
@@ -4014,6 +4238,13 @@ bool cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
 extern const TSLanguage *tree_sitter_python(void);
 
+/* field_defs types are project QNs already (the pipeline's Python field
+ * fold resolved them), so each one becomes a NAMED type verbatim. */
+static const CBMType *py_field_def_type(CBMArena *arena, const char *text, const char *module_qn) {
+    (void)module_qn;
+    return cbm_type_named(arena, text);
+}
+
 /* Build a registry from CBMLSPDef[] supplied by the caller — covers both
  * the source file's own defs and cross-file referenced defs. */
 static void py_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRegistry *reg,
@@ -4037,6 +4268,12 @@ static void py_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRe
                               strcmp(d->label, "Protocol") == 0;
             rt.embedded_types = cbm_registry_split_pipe(arena, d->embedded_types, NULL);
             rt.method_names = cbm_registry_split_pipe(arena, d->method_names_str, NULL);
+            /* Annotated instance fields (#66 item 2). Registered here, before
+             * the shared registry is sealed, so a class imported from another
+             * file keeps its field types; the per-file walk only sees the
+             * fields of classes declared in the file it walks. */
+            cbm_registry_parse_field_defs(arena, d->field_defs, py_field_def_type, NULL,
+                                          &rt.field_names, &rt.field_types);
             cbm_registry_add_type(reg, rt);
         }
     }
