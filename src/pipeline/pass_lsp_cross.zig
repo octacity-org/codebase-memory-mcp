@@ -416,6 +416,17 @@ fn pxcBuildZigTypeFn(arena: *Arena, src: *const Definition, module_qn: CStr, dst
 /// Convert one CBMDefinition into a CBMLSPDef. Returns 0 on success, -1
 /// to skip (unsupported label or missing required field). dst gets borrowed
 /// pointers into src and into `arena` for synthesised composites.
+/// The registry scope of a module (#66 item 4): for Python, a package
+/// file's `proj.pkg.__init__` resolves names as `proj.pkg`, where its symbols
+/// live. def_module_qn keeps the raw identity (module/import indexing).
+fn pxcSymbolScope(arena: ?*Arena, lang: Language, module_qn: CStr) CStr {
+    if (lang != c.CBM_LANG_PYTHON or module_qn == null) return module_qn;
+    const n = c.cbm_fqn_symbol_scope_len(module_qn);
+    if (module_qn[n] == 0) return module_qn;
+    const scope: CStr = c.cbm_arena_strndup(arena, module_qn, n);
+    return if (scope != null) scope else module_qn;
+}
+
 fn pxcBuildLspDef(
     arena: *Arena,
     src: *const Definition,
@@ -451,7 +462,7 @@ fn pxcBuildLspDef(
     // bases resolved against the project registry; everyone else keeps the
     // raw source spelling their own registrar already knows how to handle.
     dst.embedded_types = if (reg != null and pxcLangResolvesBaseQns(lang))
-        pxcJoinBaseQns(arena, src.base_classes, reg, module_qn, imp_keys, imp_vals, imp_count)
+        pxcJoinBaseQns(arena, src.base_classes, reg, pxcSymbolScope(arena, lang, module_qn), imp_keys, imp_vals, imp_count)
     else
         pxcJoinPipe(arena, src.base_classes);
     dst.lang = lang;
@@ -515,6 +526,117 @@ fn pxcFoldGoStructFields(arena: ?*Arena, result: ?*const FileResult, defs: [*c]L
         }
         buf[p] = 0;
         dst.field_defs = buf;
+    }
+}
+
+/// Python annotation text -> the one type name it declares, or null. Strips
+/// a string-literal forward reference and unwraps `Optional[X]`, `X | None`
+/// and `None | X`; anything else with brackets, commas or a real union
+/// (generics, Callable, Union[A, B]) names no single receiver type.
+fn pxcPyAnnotationTypeName(arena: ?*Arena, text: CStr) CStr {
+    if (text == null) return null;
+    var t: []const u8 = std.mem.trim(u8, std.mem.span(text), " ");
+    if (t.len >= 2 and (t[0] == '"' or t[0] == '\'') and t[t.len - 1] == t[0]) {
+        t = t[1 .. t.len - 1];
+    }
+    for ([_][]const u8{ "Optional[", "typing.Optional[" }) |prefix| {
+        if (t.len > prefix.len + 1 and std.mem.startsWith(u8, t, prefix) and t[t.len - 1] == ']') {
+            t = t[prefix.len .. t.len - 1];
+            break;
+        }
+    }
+    const none_tail = " | None";
+    const none_head = "None | ";
+    if (t.len > none_tail.len and std.mem.endsWith(u8, t, none_tail)) {
+        t = t[0 .. t.len - none_tail.len];
+    } else if (t.len > none_head.len and std.mem.startsWith(u8, t, none_head)) {
+        t = t[none_head.len..];
+    }
+    if (t.len == 0) return null;
+    for (t) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') return null;
+    }
+    return c.cbm_arena_strndup(arena, t.ptr, t.len);
+}
+
+/// Python (#66 item 2): fold the file's annotated instance fields
+/// (result.field_types) into their class defs' field_defs as
+/// "name:QN|name:QN", the format py_register_lsp_defs reads. Each annotation
+/// resolves through the same registry, import map, weak-strategy veto and
+/// type-like veto as the file's base classes (pxcResolveBaseQn): a field whose
+/// type is not a confidently-known project type is left out, never guessed.
+/// Without this, field types were only known while the class's own file was
+/// walked, so `r.client.get()` on a class imported from another file lost
+/// the type of `client`. Linear in the file: one hash of its class defs, one
+/// pass over its fields.
+fn pxcFoldPyFieldTypes(
+    arena: ?*Arena,
+    result: ?*const FileResult,
+    defs: [*c]LspDef,
+    start: c_int,
+    end: c_int,
+    reg: ?*const Registry,
+    module_qn: CStr,
+    imp_keys: StrList,
+    imp_vals: StrList,
+    imp_count: c_int,
+) void {
+    const res = result orelse return;
+    const nf: usize = if (res.field_types.count > 0) ix(res.field_types.count) else 0;
+    if (arena == null or nf == 0 or defs == null or start >= end or reg == null) return;
+    const ndefs = ix(end - start);
+    const by_qn = c.cbm_ht_create(@intCast(ndefs)) orelse return;
+    defer c.cbm_ht_free(by_qn);
+    const owners: [*c]c_int = @ptrCast(@alignCast(c.cbm_arena_alloc(arena, nf * @sizeOf(c_int))));
+    const type_qns: [*c]CStr = @ptrCast(@alignCast(c.cbm_arena_alloc(arena, nf * @sizeOf(CStr))));
+    // Per class def: exact buffer size, then the write cursor into it.
+    const lens: [*c]usize = @ptrCast(@alignCast(c.cbm_arena_alloc(arena, ndefs * @sizeOf(usize))));
+    const used: [*c]usize = @ptrCast(@alignCast(c.cbm_arena_alloc(arena, ndefs * @sizeOf(usize))));
+    if (owners == null or type_qns == null or lens == null or used == null) return;
+    @memset(lens[0..ndefs], 0);
+    @memset(used[0..ndefs], 0);
+    for (ix(start)..ix(end)) |si| {
+        const d = util.at(defs, si);
+        if (d.label != null and streq(d.label, "Class") and d.qualified_name != null) {
+            _ = c.cbm_ht_set(by_qn, d.qualified_name, @ptrCast(d));
+        }
+    }
+    for (0..nf) |f| {
+        const ft = util.at(res.field_types.items, f);
+        owners[f] = -1;
+        type_qns[f] = null;
+        if (ft.class_qn == null or ft.field_name == null or ft.field_name[0] == 0) continue;
+        const owner: ?*LspDef = @ptrCast(@alignCast(c.cbm_ht_get(by_qn, ft.class_qn)));
+        const o = owner orelse continue;
+        const name = pxcPyAnnotationTypeName(arena, ft.type_text);
+        if (name == null) continue;
+        const qn = pxcResolveBaseQn(reg, name, module_qn, imp_keys, imp_vals, imp_count);
+        if (qn == null) continue;
+        const slot: usize = (@intFromPtr(o) - @intFromPtr(&defs[0])) / @sizeOf(LspDef);
+        owners[f] = @intCast(slot);
+        type_qns[f] = qn;
+        // "name:QN" plus one byte for the '|' or the NUL after it.
+        lens[slot - ix(start)] += c.strlen(ft.field_name) + 1 + c.strlen(qn) + 1;
+    }
+    for (ix(start)..ix(end)) |si| {
+        const n = lens[si - ix(start)];
+        if (n == 0) continue;
+        const buf: MutStr = @ptrCast(c.cbm_arena_alloc(arena, n));
+        if (buf == null) {
+            lens[si - ix(start)] = 0;
+            continue;
+        }
+        buf[0] = 0;
+        util.at(defs, si).field_defs = buf;
+    }
+    for (0..nf) |f| {
+        if (owners[f] < 0) continue;
+        const slot: usize = @intCast(owners[f]);
+        const k = slot - ix(start);
+        if (lens[k] == 0) continue;
+        const buf: MutStr = @constCast(util.at(defs, slot).field_defs);
+        const wrote = c.snprintf(buf + used[k], lens[k] - used[k], "%s%s:%s", @as(CStr, if (used[k] != 0) "|" else ""), util.at(res.field_types.items, f).field_name, type_qns[f]);
+        if (wrote > 0) used[k] += @intCast(wrote);
     }
 }
 
@@ -644,6 +766,9 @@ pub export fn cbm_pxc_collect_all_defs(
             {
                 idx += 1;
             }
+        }
+        if (file.language == c.CBM_LANG_PYTHON) {
+            pxcFoldPyFieldTypes(&result.arena, result, defs, file_start, idx, base_reg, pxcSymbolScope(&result.arena, file.language, def_modules[fi]), imp_keys, imp_vals, imp_count);
         }
         pxcFreeImportMap(imp_keys, imp_vals, imp_count); // NULL-safe
         if (file.language == c.CBM_LANG_GO or is_zig) {

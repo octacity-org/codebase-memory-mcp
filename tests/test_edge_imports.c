@@ -551,6 +551,115 @@ TEST(ei_go_import_never_binds_symbol) {
     PASS();
 }
 
+/* #66 item 1 helper: inbound edges of `edge_type` onto the (single) node
+ * named `name` with label `label`; -1 when that node is missing. */
+static int ei_inbound_edges_on(cbm_store_t *store, const char *project, const char *name,
+                               const char *label, const char *edge_type) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_name(store, project, name, &nodes, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int64_t id = 0;
+    for (int i = 0; i < count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, label) == 0) {
+            id = nodes[i].id;
+        }
+    }
+    cbm_store_free_nodes(nodes, count);
+    if (id == 0) {
+        return -1;
+    }
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    if (cbm_store_find_edges_by_target_type(store, id, edge_type, &edges, &n) != CBM_STORE_OK) {
+        return -1;
+    }
+    cbm_store_free_edges(edges, n);
+    return n;
+}
+
+/* #66 item 1 (upstream 2345): `from unittest.mock import patch` and `import
+ * copy` name EXTERNAL modules. Strategy 1 cannot resolve them, and Strategy
+ * 3's symbol-name fallback bound each to the only project definition with
+ * that leaf name (a REST view's `patch` / `copy`), so their calls followed.
+ * The true project import (`from app.util import helper`) and a project
+ * re-export (`app.base` re-exports `app.errors.BoomError`) keep their edges.
+ * `pad` > 50 files runs the same fixture through the parallel pipeline. */
+static int ei_py_external_import_case(int pad) {
+    enum { EI_66_BASE = 5, EI_66_MAX = EI_66_BASE + 64 };
+    static char names[EI_66_MAX][32];
+    EILangFile f[EI_66_MAX];
+    int n = 0;
+    f[n++] = (EILangFile){"app/views.py", "class PkgConfigView:\n"
+                                          "    def get(self, request):\n        return 1\n\n"
+                                          "    def patch(self, request):\n        return 2\n\n"
+                                          "    def copy(self):\n        return 3\n\n"
+                                          "    def loads(self, raw):\n        return 4\n"};
+    f[n++] = (EILangFile){"app/util.py", "def helper():\n    return 1\n"};
+    f[n++] = (EILangFile){"app/errors.py", "class BoomError(Exception):\n    pass\n"};
+    f[n++] = (EILangFile){"app/base.py", "from app.errors import BoomError\n"};
+    f[n++] = (EILangFile){"tests/test_views.py", "import copy\n"
+                                                 "import json\n"
+                                                 "from unittest import mock\n"
+                                                 "from unittest.mock import patch\n"
+                                                 "from app.base import BoomError\n"
+                                                 "from app.util import helper\n\n\n"
+                                                 "def test_something():\n"
+                                                 "    mock.patch(\"app.views.other\")\n"
+                                                 "    copy.copy(helper)\n"
+                                                 "    json.loads(\"{}\")\n"
+                                                 "    if helper() > 1:\n"
+                                                 "        raise BoomError()\n"
+                                                 "    with patch(\"app.views.thing\"):\n"
+                                                 "        return helper()\n"};
+    for (int i = 0; i < pad && n < EI_66_MAX; i++) {
+        snprintf(names[n], sizeof(names[n]), "pad/mod_%02d.py", i);
+        f[n] = (EILangFile){names[n], "def filler():\n    return 0\n"};
+        n++;
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int bad_imports = 0;
+    int bad_calls = 0;
+    const char *decoys[] = {"patch", "copy", "loads"};
+    for (int i = 0; i < 3; i++) {
+        int bi = store ? ei_inbound_edges_on(store, lp.project, decoys[i], "Method", "IMPORTS") : -1;
+        int bc = store ? ei_inbound_edges_on(store, lp.project, decoys[i], "Method", "CALLS") : -1;
+        if (bi != 0 || bc != 0) {
+            fprintf(stderr, "  [#66 pad=%d] PkgConfigView.%s IMPORTS=%d CALLS=%d (want 0/0)\n",
+                    pad, decoys[i], bi, bc);
+        }
+        bad_imports += bi;
+        bad_calls += bc;
+    }
+    int good_imports =
+        store ? ei_inbound_edges_on(store, lp.project, "helper", "Function", "IMPORTS") : -1;
+    int good_calls =
+        store ? ei_inbound_edges_on(store, lp.project, "helper", "Function", "CALLS") : -1;
+    int reexport_calls =
+        store ? ei_inbound_edges_on(store, lp.project, "BoomError", "Class", "CALLS") : -1;
+    int ok = bad_imports == 0 && bad_calls == 0 && good_imports >= 1 && good_calls >= 1 &&
+             reexport_calls >= 1;
+    if (!ok) {
+        fprintf(stderr,
+                "  [#66 pad=%d] helper IMPORTS=%d CALLS=%d (want >=1/>=1); "
+                "BoomError CALLS=%d (want >=1)\n",
+                pad, good_imports, good_calls, reexport_calls);
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_py_external_import_never_binds_project_symbol) {
+    /* Both legs run before asserting so a failure diagnoses both drivers. */
+    int sequential_ok = ei_py_external_import_case(0);
+    int parallel_ok = ei_py_external_import_case(60);
+    ASSERT_TRUE(sequential_ok);
+    ASSERT_TRUE(parallel_ok);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -1250,6 +1359,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_go_blank_import);
     RUN_TEST(ei_go_two_consumers_same_package);
     RUN_TEST(ei_go_import_never_binds_symbol);
+    RUN_TEST(ei_py_external_import_never_binds_project_symbol);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */
     RUN_TEST(ei_rust_mod_plus_use);

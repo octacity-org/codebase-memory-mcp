@@ -28,7 +28,7 @@ comptime {
             .{ c.CBMReadWrite, 24 },   .{ c.CBMTypeRef, 16 },   .{ c.CBMEnvAccess, 16 },
             .{ c.CBMTypeAssign, 24 },  .{ c.CBMStringRef, 32 }, .{ c.CBMInfraBinding, 24 },
             .{ c.CBMChannel, 32 },     .{ c.CBMImplTrait, 16 }, .{ c.CBMResolvedCall, 56 },
-            .{ FileResult, 4480 },
+            .{ c.CBMFieldType, 24 },   .{ FileResult, 4496 },
         };
         for (sizes) |entry| {
             if (@sizeOf(entry[0]) != entry[1]) {
@@ -310,6 +310,7 @@ const ResolvedCall = StringRecord(c.CBMResolvedCall, &.{ "caller_qn", "callee_qn
 const StringRef = StringRecord(c.CBMStringRef, &.{ "value", "enclosing_func_qn", "key_path" });
 const InfraBinding = StringRecord(c.CBMInfraBinding, &.{ "source_name", "target_url", "broker" });
 const Channel = StringRecord(c.CBMChannel, &.{ "channel_name", "transport", "enclosing_func_qn" });
+const FieldType = StringRecord(c.CBMFieldType, &.{ "class_qn", "field_name", "type_text" });
 
 fn encodeArray(b: *SpillBuf, arr: anytype, comptime R: type) void {
     putU32(b, @bitCast(arr.count));
@@ -363,6 +364,7 @@ pub export fn cbm_result_spill_encode(result: *const FileResult, out_len: *usize
     encodeArray(&b, &result.string_refs, StringRef);
     encodeArray(&b, &result.infra_bindings, InfraBinding);
     encodeArray(&b, &result.channels, Channel);
+    encodeArray(&b, &result.field_types, FieldType);
     putStr(&b, result.module_qn);
     putStr(&b, result.namespace_name);
     putStrv(&b, @ptrCast(result.exports));
@@ -409,6 +411,7 @@ pub export fn cbm_result_spill_decode(data: [*]const u8, len: usize) ?*FileResul
     decodeArray(&r, &result.string_refs, StringRef);
     decodeArray(&r, &result.infra_bindings, InfraBinding);
     decodeArray(&r, &result.channels, Channel);
+    decodeArray(&r, &result.field_types, FieldType);
     result.module_qn = takeStr(&r);
     result.namespace_name = takeStr(&r);
     result.exports = @ptrCast(takeStrv(&r));

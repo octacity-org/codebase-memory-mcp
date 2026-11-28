@@ -1601,6 +1601,167 @@ fn dotSeparators(buf: [*]u8) void {
     }
 }
 
+// ── #66 item 1 (upstream 2345): external Python imports ─────────────────────
+//
+// A Python import path spells the module chain that owns the imported name
+// (`from unittest.mock import patch` -> unittest, mock). Strategy 3 matches the
+// leaf name alone, so an EXTERNAL import (stdlib / third party: no project
+// module, Strategy 1 misses) bound to any same-named project definition, and
+// later calls followed that binding (`mock.patch` -> `RedirectView.patch`,
+// `json.loads` -> `signing.loads`).
+
+const PY_IMPORT_MAX_SEGS = 64;
+
+/// The undecorated import path in `buf`, without its leading relative dots.
+fn pyImportPath(buf: *[1024]u8, module_path: CStr) []const u8 {
+    copyUndecorated(buf, module_path);
+    var path: []const u8 = std.mem.sliceTo(buf, 0);
+    while (path.len > 0 and path[0] == '.') path = path[1..];
+    return path;
+}
+
+/// True when the segments of `path` before its LAST `name` segment occur, in
+/// order, among the enclosing segments (all but the leaf) of `hit_qn`. A path
+/// with no segment before `name` has no chain to check and always matches.
+fn pyChainInQn(path: []const u8, name: []const u8, hit_qn: []const u8) bool {
+    var segs: [PY_IMPORT_MAX_SEGS][]const u8 = undefined;
+    var nseg: usize = 0;
+    var name_at: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |seg| {
+        if (nseg == segs.len) break;
+        if (std.mem.eql(u8, seg, name)) name_at = nseg;
+        segs[nseg] = seg;
+        nseg += 1;
+    }
+    if (name_at == 0) return true;
+    const leaf_dot = std.mem.lastIndexOfScalar(u8, hit_qn, '.') orelse return false;
+    var want: usize = 0;
+    var hit_it = std.mem.splitScalar(u8, hit_qn[0..leaf_dot], '.');
+    while (hit_it.next()) |seg| {
+        if (want == name_at) break;
+        if (std.mem.eql(u8, seg, segs[want])) want += 1;
+    }
+    return want == name_at;
+}
+
+/// C entry point for pyChainInQn over a raw import path (see
+/// pipeline_internal.h). Leading relative dots and ` as alias` are ignored.
+pub export fn cbm_python_import_path_matches_qn(module_path: CStr, name: CStr, hit_qn: CStr) bool {
+    if (module_path == null or name == null or hit_qn == null) return true;
+    var buf: [1024]u8 = undefined;
+    return pyChainInQn(pyImportPath(&buf, module_path), std.mem.span(name), std.mem.span(hit_qn));
+}
+
+fn strListHas(keys: [*c]CStr, count: c_int, name: []const u8) bool {
+    if (keys == null) return false;
+    for (0..ix(count)) |i| {
+        const k = keys[i];
+        if (k != null and std.mem.eql(u8, std.mem.span(k), name)) return true;
+    }
+    return false;
+}
+
+/// Call side. An imported name binds the file's identifier for the whole
+/// module. When that import is external it never materializes, and the call
+/// falls through to project-wide short-name strategies. True when the callee's
+/// root identifier is bound by this file's Python imports, and EVERY such
+/// binding is external (its local name is not among `imp_keys`, the local
+/// names of the file's materialized IMPORTS edges) with a module chain that
+/// does not occur in `resolved_qn`. A project import is never judged: a
+/// project module may re-export a name from anywhere.
+///
+/// The chain each binding proves:
+///   `from m.n import x [as y]`  -> m.n (members reached THROUGH x may live on
+///                                  any type, so they are not compared)
+///   `import copy`               -> the callee's own dotted path (copy.copy)
+///   `import numpy as np`        -> numpy + the callee after its root
+///   `import os.path`            -> the callee's own dotted path. Extraction
+///                                  records this as local `path`, but Python
+///                                  binds the root `os`; a callee that spells
+///                                  `os.path.` is bound by it.
+pub export fn cbm_python_import_binding_contradicts(
+    imports: ?*const c.CBMImportArray,
+    callee_name: CStr,
+    resolved_qn: CStr,
+    imp_keys: [*c]CStr,
+    imp_count: c_int,
+) bool {
+    const imps = imports orelse return false;
+    if (imps.count <= 0 or callee_name == null or callee_name[0] == 0 or
+        resolved_qn == null or resolved_qn[0] == 0)
+    {
+        return false;
+    }
+    const callee = std.mem.span(callee_name);
+    const root = callee[0 .. std.mem.indexOfScalar(u8, callee, '.') orelse callee.len];
+    const hit = std.mem.span(resolved_qn);
+    var bound = false;
+    for (0..ix(imps.count)) |i| {
+        const imp = util.at(imps.items, i);
+        if (imp.local_name == null or imp.module_path == null) continue;
+        const local = std.mem.span(imp.local_name);
+        const relative = imp.module_path[0] == '.';
+        var buf: [1024]u8 = undefined;
+        const full = pyImportPath(&buf, imp.module_path);
+        if (full.len == 0) continue;
+        const last_dot = std.mem.lastIndexOfScalar(u8, full, '.');
+        const plain_dotted = !relative and last_dot != null and callee.len > full.len and
+            std.mem.startsWith(u8, callee, full) and callee[full.len] == '.' and
+            std.mem.eql(u8, local, full[last_dot.? + 1 ..]);
+        if (!std.mem.eql(u8, local, root) and !plain_dotted) continue;
+
+        var chain_buf: [1024]u8 = undefined;
+        var chain: []const u8 = full;
+        if (plain_dotted or (!relative and last_dot == null and std.mem.eql(u8, local, full))) {
+            chain = callee;
+        } else if (!relative and last_dot == null) {
+            chain = std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ full, callee[root.len..] }) catch full;
+        }
+        const leaf = if (std.mem.lastIndexOfScalar(u8, chain, '.')) |d| chain[d + 1 ..] else chain;
+        if (pyChainInQn(chain, leaf, hit) or strListHas(imp_keys, imp_count, local)) {
+            return false; // consistent with the target, or a project import
+        }
+        bound = true;
+    }
+    return bound;
+}
+
+/// Whether a Python import's module lives in this project. Relative imports
+/// always do; otherwise the module part (the path minus the imported name)
+/// must resolve to a graph node. Strategy 1 has already missed the full path.
+fn pythonImportModuleInProject(ctx: *const Ctx, source_rel: CStr, module_path: CStr) bool {
+    if (module_path == null or module_path[0] == '.') return true;
+    var part: [1024]u8 = undefined;
+    copyUndecorated(&part, module_path);
+    const dot: MutStr = c.strrchr(&part, '.');
+    if (dot == null) return false; // `import x`: Strategy 1 already missed x itself
+    dot[0] = 0;
+    const qn = cbm_pipeline_resolve_module(ctx, source_rel, &part);
+    const found = qn != null and c.cbm_gbuf_find_by_qn(ctx.gbuf, qn) != null;
+    c.free(qn);
+    return found;
+}
+
+/// A dot-less, non-relative Python import path is always a plain module
+/// import (`import copy`, `import numpy as np`): every from-import records
+/// `module.name`. It names a module.
+fn pythonIsPlainModuleImport(imp: *const c.CBMImport) bool {
+    const p = imp.module_path;
+    return p != null and p[0] != '.' and p[0] != 0 and c.strchr(p, '.') == null;
+}
+
+/// Strategy 3 hit filter for an EXTERNAL Python import. The hit must spell
+/// the import's module chain (a src/ layout the module resolver missed still
+/// does), and whatever names a module (an enclosing path segment, or the
+/// path of a plain `import x`) may only bind a Module/File node: `import copy`
+/// must not fall back to a project method called `copy`.
+fn pythonExternalHitRejected(imp: *const c.CBMImport, name: CStr, enclosing_segment: bool, hit: *const Node) bool {
+    if (!cbm_python_import_path_matches_qn(imp.module_path, name, hit.qualified_name)) return true;
+    const names_module = enclosing_segment or pythonIsPlainModuleImport(imp);
+    return names_module and !streq(hit.label, "Module") and !streq(hit.label, "File");
+}
+
 pub export fn cbm_pipeline_resolve_import_node(
     ctx_c: ?*const Ctx,
     source_rel: CStr,
@@ -1672,8 +1833,8 @@ pub export fn cbm_pipeline_resolve_import_node(
             if (pb[0] == '/' or pb[0] == '\\') src_base = pb + 1;
         }
     }
-    const symbol_fallback_allowed =
-        cbm_import_symbol_fallback_allowed(c.cbm_language_for_filename(src_base));
+    const src_lang = c.cbm_language_for_filename(src_base);
+    const symbol_fallback_allowed = cbm_import_symbol_fallback_allowed(src_lang);
 
     // Strategy 1b: sibling-file resolution for build/markup grammars whose
     // import string is a sibling filename or directory (SCSS partials, Just/
@@ -1798,7 +1959,12 @@ pub export fn cbm_pipeline_resolve_import_node(
             mp[d] = 0;
             end = d;
         }
-        if (symbol_fallback_allowed) for (cands[0..ncands]) |name| {
+        // #66 item 1: a Python import whose module is not in the project
+        // (stdlib / third party) may only fall back to a hit that spells its
+        // module chain.
+        const py_external = symbol_fallback_allowed and src_lang == c.CBM_LANG_PYTHON and
+            !pythonImportModuleInProject(ctx, source_rel, imp.module_path);
+        if (symbol_fallback_allowed) for (cands[0..ncands], 0..) |name, ci| {
             var hits: [*c][*c]const Node = null;
             var n: c_int = 0;
             if (c.cbm_gbuf_find_by_name(ctx.gbuf, name, &hits, &n) == 0 and hits != null) {
@@ -1817,6 +1983,9 @@ pub export fn cbm_pipeline_resolve_import_node(
                         streq(cand.qualified_name, source_file_qn))
                     {
                         continue; // self
+                    }
+                    if (py_external and pythonExternalHitRejected(imp, name, ci > 0, cand)) {
+                        continue; // not the external module's symbol
                     }
                     if (best == null or (cand.qualified_name != null and
                         best.?.qualified_name != null and

@@ -12,6 +12,7 @@
 #include "lsp/py_lsp.h"
 #include "lsp/lsp_work.h"
 #include "../src/pipeline/pass_lsp_cross.h"
+#include "pipeline/lsp_resolve.h"
 
 /* ── Helpers — same shape as test_go_lsp.c ──────────────────────── */
 
@@ -519,6 +520,116 @@ static int find_resolved_arr(const CBMResolvedCallArray *arr, const char *caller
             return i;
     }
     return -1;
+}
+
+/* #66 item 2: a method call through a typed instance field of a class
+ * imported from ANOTHER file. The field type reaches the resolver only
+ * through CBMLSPDef.field_defs on the class def (per-file registry path). */
+TEST(pylsp_crossfile_receiver_through_typed_field) {
+    const char *source = "from trainer import Trainer\n"
+                         "def run(trainer: Trainer):\n"
+                         "    strategies = trainer.strategies\n"
+                         "    return strategies.process_batch()\n";
+    CBMLSPDef defs[3];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "contracts.Contract";
+    defs[0].short_name = "Contract";
+    defs[0].label = "Class";
+    defs[0].def_module_qn = "contracts";
+    defs[1].qualified_name = "contracts.Contract.process_batch";
+    defs[1].short_name = "process_batch";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "contracts.Contract";
+    defs[1].def_module_qn = "contracts";
+    defs[2].qualified_name = "trainer.Trainer";
+    defs[2].short_name = "Trainer";
+    defs[2].label = "Class";
+    defs[2].def_module_qn = "trainer";
+    defs[2].field_defs = "strategies:contracts.Contract";
+    for (int i = 0; i < 3; i++)
+        defs[i].lang = CBM_LANG_PYTHON;
+    const char *imp_names[] = {"Trainer"};
+    const char *imp_qns[] = {"trainer.Trainer"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    cbm_run_py_lsp_cross(&arena, source, (int)strlen(source), "test.loop", defs, 3, imp_names,
+                         imp_qns, 1, NULL, &out);
+    int hit = find_resolved_arr(&out, "run", "Contract.process_batch");
+    cbm_arena_destroy(&arena);
+    ASSERT_GTE(hit, 0);
+    PASS();
+}
+
+/* #66 item 2 on the production path: the sealed shared Tier-2 registry. The
+ * direct chain, the local alias and a field inherited from a base class
+ * resolve; an undeclared field and a field whose type has no such method
+ * stay unresolved (never guessed). */
+TEST(pylsp_crossfile_typed_field_shared_registry) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[5];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "contracts.Contract";
+    defs[0].short_name = "Contract";
+    defs[0].label = "Class";
+    defs[0].def_module_qn = "contracts";
+    defs[1].qualified_name = "contracts.Contract.process_batch";
+    defs[1].short_name = "process_batch";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "contracts.Contract";
+    defs[1].def_module_qn = "contracts";
+    defs[2].qualified_name = "trainer.Trainer";
+    defs[2].short_name = "Trainer";
+    defs[2].label = "Class";
+    defs[2].def_module_qn = "trainer";
+    defs[2].field_defs = "strategies:contracts.Contract|name:builtins.str";
+    defs[3].qualified_name = "trainer.SubTrainer";
+    defs[3].short_name = "SubTrainer";
+    defs[3].label = "Class";
+    defs[3].def_module_qn = "trainer";
+    defs[3].embedded_types = "trainer.Trainer";
+    defs[4].qualified_name = "trainer.Other";
+    defs[4].short_name = "Other";
+    defs[4].label = "Class";
+    defs[4].def_module_qn = "trainer";
+    for (int i = 0; i < 5; i++)
+        defs[i].lang = CBM_LANG_PYTHON;
+    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, defs, 5);
+    ASSERT_NOT_NULL(reg);
+    ASSERT_TRUE(reg->read_only);
+    const char *src = "from trainer import Trainer, SubTrainer, Other\n"
+                      "def direct(t: Trainer):\n"
+                      "    return t.strategies.process_batch()\n"
+                      "def alias(t: Trainer):\n"
+                      "    s = t.strategies\n"
+                      "    return s.process_batch()\n"
+                      "def inherited(t: SubTrainer):\n"
+                      "    return t.strategies.process_batch()\n"
+                      "def undeclared(t: Other):\n"
+                      "    return t.strategies.process_batch()\n"
+                      "def wrong_type(t: Trainer):\n"
+                      "    return t.name.process_batch()\n";
+    const char *imp_names[] = {"Trainer", "SubTrainer", "Other"};
+    const char *imp_qns[] = {"trainer.Trainer", "trainer.SubTrainer", "trainer.Other"};
+    CBMTypeRegistry overlay;
+    cbm_registry_init(&overlay, &arena);
+    overlay.fallback = reg;
+    CBMResolvedCallArray out = {0};
+    cbm_run_py_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.loop", &overlay,
+                                       imp_names, imp_qns, 3, NULL, &out);
+    int direct = find_resolved_arr(&out, "direct", "Contract.process_batch");
+    int alias = find_resolved_arr(&out, "alias", "Contract.process_batch");
+    int inherited = find_resolved_arr(&out, "inherited", "Contract.process_batch");
+    int undeclared = find_resolved_arr(&out, "undeclared", "process_batch");
+    int wrong_type = find_resolved_arr(&out, "wrong_type", "process_batch");
+    cbm_arena_destroy(&arena);
+    ASSERT_GTE(direct, 0);
+    ASSERT_GTE(alias, 0);
+    ASSERT_GTE(inherited, 0);
+    ASSERT_EQ(undeclared, -1);
+    ASSERT_EQ(wrong_type, -1);
+    PASS();
 }
 
 TEST(pylsp_crossfile_method_dispatch) {
@@ -1793,7 +1904,261 @@ TEST(pylsp_issue54_depth_failure_reports_all_entry_points) {
 
 /* ── Suite ─────────────────────────────────────────────────────── */
 
+/* ── #66 item 3 — module-level callers join exact LSP rows ─────── */
+
+/* The one extracted call at `site_text` with caller `caller` joins an exact
+ * LSP row whose callee is `target`. Extraction names a top-level caller by
+ * the bare Module QN; an LSP row named "<module>.__module__" never joins. */
+static bool pylsp_module_call_joins(const CBMFileResult *r, const char *source,
+                                    const char *site_text, const char *caller,
+                                    const char *target) {
+    const char *site = strstr(source, site_text);
+    if (!site)
+        return false;
+    uint32_t start = (uint32_t)(site - source);
+    const CBMCall *call = NULL;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->enclosing_func_qn && strcmp(c->enclosing_func_qn, caller) == 0 &&
+            c->site_start_byte == start) {
+            if (call)
+                return false; /* ambiguous site */
+            call = c;
+        }
+    }
+    if (!call) {
+        printf("  no extracted call at '%s' with caller %s\n", site_text, caller);
+        return false;
+    }
+    const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&r->resolved_calls, call, false);
+    if (!hit || !hit->callee_qn || strcmp(hit->callee_qn, target) != 0) {
+        printf("  '%s' (caller %s) joined %s, want %s\n", site_text, caller,
+               hit && hit->callee_qn ? hit->callee_qn : "(none)", target);
+        return false;
+    }
+    return true;
+}
+
+static bool pylsp_no_dunder_module_caller(const CBMFileResult *r) {
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const char *c = r->resolved_calls.items[i].caller_qn;
+        if (c && strstr(c, ".__module__")) {
+            printf("  phantom caller %s\n", c);
+            return false;
+        }
+    }
+    return true;
+}
+
+TEST(pylsp_module_level_calls_join_module_caller) {
+    static const char source[] = "class Alpha:\n"
+                                 "    def render(self):\n"
+                                 "        return 1\n"
+                                 "def helper():\n"
+                                 "    return 2\n"
+                                 "def control():\n"
+                                 "    inner = Alpha()\n"
+                                 "    inner.render()\n"
+                                 "module_a = Alpha()\n"
+                                 "module_a.render()\n"
+                                 "helper()\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON, "test",
+                                        "app.py", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_STR_EQ(r->module_qn, "test.app");
+    bool ok = pylsp_module_call_joins(r, source, "module_a.render()", "test.app",
+                                      "test.app.Alpha.render") &&
+              pylsp_module_call_joins(r, source, "helper()\n", "test.app", "test.app.helper") &&
+              pylsp_module_call_joins(r, source, "inner.render()", "test.app.control",
+                                      "test.app.Alpha.render") &&
+              pylsp_no_dunder_module_caller(r);
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+
+    /* A package file keeps its raw file identity as the top-level caller.
+     * A builtin target keeps this independent of package symbol scoping. */
+    static const char init_source[] = "PACKAGE_SIZE = len([1])\n";
+    r = cbm_extract_file(init_source, (int)strlen(init_source), CBM_LANG_PYTHON, "test",
+                         "pkg/__init__.py", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(r->module_qn, "test.pkg.__init__");
+    ok = pylsp_module_call_joins(r, init_source, "len([1])", "test.pkg.__init__",
+                                 "builtins.len") &&
+         pylsp_no_dunder_module_caller(r);
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* #66 item 4: classes and functions in pkg/__init__.py are `test.pkg.X`. The
+ * LSP names their callers and targets in that scope (so they join the
+ * extracted calls), qualifies a same-file base class in it, and keeps the
+ * raw file identity only for the top-level caller. */
+TEST(pylsp_package_init_symbols_use_package_scope) {
+    static const char source[] = "class Base:\n"
+                                 "    def run(self):\n"
+                                 "        return 1\n"
+                                 "class Child(Base):\n"
+                                 "    pass\n"
+                                 "def helper():\n"
+                                 "    return 2\n"
+                                 "def caller():\n"
+                                 "    return helper()\n"
+                                 "def use():\n"
+                                 "    child = Child()\n"
+                                 "    return child.run()\n"
+                                 "TOP = (helper())\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON, "test",
+                                        "pkg/__init__.py", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(r->module_qn, "test.pkg.__init__");
+    bool ok =
+        pylsp_module_call_joins(r, source, "helper()\ndef use", "test.pkg.caller",
+                                "test.pkg.helper") &&
+        pylsp_module_call_joins(r, source, "child.run()", "test.pkg.use", "test.pkg.Base.run") &&
+        pylsp_module_call_joins(r, source, "helper())\n", "test.pkg.__init__", "test.pkg.helper");
+    for (int i = 0; ok && i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->callee_qn && strstr(rc->callee_qn, "__init__.")) {
+            printf("  phantom callee %s\n", rc->callee_qn);
+            ok = false;
+        }
+        if (rc->caller_qn && strstr(rc->caller_qn, "__init__.")) {
+            printf("  phantom caller %s\n", rc->caller_qn);
+            ok = false;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* #66 item 5: calls in a decorator argument, a class base and a class-body
+ * statement are walked by the LSP where the class statement executes, and
+ * join the extracted call with its extracted caller (the Module at module
+ * level, the enclosing function for a local class). A method body is not
+ * evaluated at class-definition time, and a class-local binding is not
+ * visible inside a method. */
+TEST(pylsp_class_body_and_decorator_calls_resolve) {
+    static const char source[] = "def compute():\n"
+                                 "    return 1\n"
+                                 "def make_base():\n"
+                                 "    return object\n"
+                                 "def route(path):\n"
+                                 "    def wrap(f):\n"
+                                 "        return f\n"
+                                 "    return wrap\n"
+                                 "class Helper:\n"
+                                 "    def go(self):\n"
+                                 "        return 2\n"
+                                 "@route(\"/x\")\n"
+                                 "def handler():\n"
+                                 "    return 3\n"
+                                 "class A(make_base()):\n"
+                                 "    x = compute()\n"
+                                 "    h = Helper()\n"
+                                 "    y = h.go()\n"
+                                 "    @route(\"/m\")\n"
+                                 "    def method(self):\n"
+                                 "        return compute()\n"
+                                 "class B:\n"
+                                 "    svc = Helper()\n"
+                                 "    def m(self):\n"
+                                 "        return svc.go()\n"
+                                 "def outer():\n"
+                                 "    class Local:\n"
+                                 "        z = compute()\n"
+                                 "    return Local\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON, "test",
+                                        "app.py", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    bool ok =
+        pylsp_module_call_joins(r, source, "route(\"/x\")", "test.app", "test.app.route") &&
+        pylsp_module_call_joins(r, source, "make_base()):", "test.app", "test.app.make_base") &&
+        pylsp_module_call_joins(r, source, "compute()\n    h = Helper()", "test.app",
+                                "test.app.compute") &&
+        pylsp_module_call_joins(r, source, "h.go()", "test.app", "test.app.Helper.go") &&
+        pylsp_module_call_joins(r, source, "route(\"/m\")", "test.app", "test.app.route") &&
+        pylsp_module_call_joins(r, source, "compute()\n    return Local", "test.app.outer",
+                                "test.app.compute") &&
+        /* The method body still resolves with the method as caller ... */
+        pylsp_module_call_joins(r, source, "compute()\nclass B", "test.app.A.method",
+                                "test.app.compute");
+    /* ... and is never evaluated with the class-definition-time caller. */
+    const char *msite = strstr(source, "compute()\nclass B");
+    const char *svc = strstr(source, "svc.go()");
+    for (int i = 0; ok && i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->site_start_byte == (uint32_t)(msite - source) && rc->caller_qn &&
+            strcmp(rc->caller_qn, "test.app") == 0) {
+            printf("  method body evaluated at class definition time\n");
+            ok = false;
+        }
+        if (rc->site_start_byte == (uint32_t)(svc - source) && rc->callee_qn &&
+            strstr(rc->callee_qn, "Helper.go")) {
+            printf("  class-local binding leaked into a method\n");
+            ok = false;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Cross-file entry points copy the top-level caller into their arena: the
+ * module_qn argument may be a temporary owned by the caller. */
+TEST(pylsp_module_level_cross_caller_owns_module_qn) {
+    static const char source[] = "from helpers import Alpha\n"
+                                 "module_a = Alpha()\n"
+                                 "module_a.render()\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.helpers.Alpha",
+         .short_name = "Alpha",
+         .label = "Class",
+         .def_module_qn = "test.helpers",
+         .lang = CBM_LANG_PYTHON},
+        {.qualified_name = "test.helpers.Alpha.render",
+         .short_name = "render",
+         .label = "Method",
+         .receiver_type = "test.helpers.Alpha",
+         .def_module_qn = "test.helpers",
+         .return_types = "int",
+         .lang = CBM_LANG_PYTHON},
+    };
+    const char *import_names[] = {"Alpha"};
+    const char *import_qns[] = {"test.helpers.Alpha"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    char module_input[32];
+    snprintf(module_input, sizeof(module_input), "%s", "test.app");
+    CBMResolvedCallArray out = {0};
+    CBMLSPStatus st = cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source),
+                                                  module_input, defs, 2, import_names,
+                                                  import_qns, 1, NULL, &out);
+    memset(module_input, 'x', strlen(module_input));
+    int hits = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *rc = &out.items[i];
+        if (rc->caller_qn && strcmp(rc->caller_qn, "test.app") == 0 && rc->callee_qn &&
+            strcmp(rc->callee_qn, "test.helpers.Alpha.render") == 0)
+            hits++;
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(st, CBM_LSP_COMPLETE);
+    ASSERT_EQ(hits, 1);
+    PASS();
+}
+
 SUITE(py_lsp) {
+    /* #66 item 3 — module-level callers */
+    RUN_TEST(pylsp_module_level_calls_join_module_caller);
+    RUN_TEST(pylsp_module_level_cross_caller_owns_module_qn);
+    /* #66 item 4 — package symbol scope */
+    RUN_TEST(pylsp_package_init_symbols_use_package_scope);
+    /* #66 item 5 — class-body and decorator calls */
+    RUN_TEST(pylsp_class_body_and_decorator_calls_resolve);
     /* Phase 2 — smoke */
     RUN_TEST(pylsp_smoke_empty);
     RUN_TEST(pylsp_smoke_one_function);
@@ -1827,6 +2192,8 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_pep695_generic_class);
     /* Phase 9 — cross-file */
     RUN_TEST(pylsp_crossfile_method_dispatch);
+    RUN_TEST(pylsp_crossfile_receiver_through_typed_field);
+    RUN_TEST(pylsp_crossfile_typed_field_shared_registry);
     RUN_TEST(pylsp_fused_self_attr_chain_via_overlay);
     RUN_TEST(pylsp_crossfile_classmethod_on_class_issue228);
     RUN_TEST(pylsp_crossfile_inheritance);

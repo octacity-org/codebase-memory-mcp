@@ -247,6 +247,14 @@ char *cbm_fqn_compute_source_lang(CBMArena *a, const char *project, const char *
 // Folder QN: project.dir_parts
 char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
 
+// Python symbol scope of a module QN (#66 item 4): the length of `module_qn`
+// without a trailing ".__init__" when a nonempty prefix precedes it, else its
+// whole length. `pkg/__init__.py` has the file identity "proj.pkg.__init__"
+// but its classes and functions are "proj.pkg.X"; symbol QNs are built from
+// the scope, Module nodes and top-level callers keep the raw identity.
+// Python only: callers establish the language. NULL returns 0.
+size_t cbm_fqn_symbol_scope_len(const char *module_qn);
+
 /* Flatten a JS/TS `template_string` node into plain text: string fragments are
  * kept verbatim and each ${...} substitution becomes the "{}" placeholder, so
  * client-side URLs built from template literals share the canonical parameter
