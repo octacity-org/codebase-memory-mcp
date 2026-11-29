@@ -131,8 +131,11 @@ uint64_t cbm_thread_cpu_time_ns(void);
 
 /* ── gmtime_r (Windows lacks it) ─────────────────────────────── */
 #ifdef _WIN32
+/* _gmtime64_s, not gmtime_s: MinGW's gmtime_s is a header-only inline that
+ * Zig's translate-c turns into an extern the C runtime does not export.
+ * time_t is 64-bit on every Windows target we build. */
 static inline struct tm *cbm_gmtime_r(const time_t *timep, struct tm *result) {
-    return gmtime_s(result, timep) == 0 ? result : NULL;
+    return _gmtime64_s(result, timep) == 0 ? result : NULL;
 }
 #else
 #define cbm_gmtime_r gmtime_r
