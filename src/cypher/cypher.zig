@@ -607,7 +607,6 @@ const ResultBuilder = struct {
     columns: [*c]CStr = null,
     col_count: c_int = 0,
     total_bytes: usize = 0,
-    bytes_exceeded: bool = false,
 };
 
 fn rbInit(rb: *ResultBuilder) void {
@@ -1448,10 +1447,11 @@ fn rbHoldsRow(rb: *const ResultBuilder, vals: [*c]const CStr) bool {
     return false;
 }
 
-/// Add one projected row under a row cap, skipping a row DISTINCT already
-/// holds. Returns false once a new row arrives with the cap full: the caller
-/// stops projecting. vals entries may be null; they project as "".
-fn rbAddRowCapped(rb: *ResultBuilder, d: *RbDistinct, vals: [*c]CStr, cap: c_int) bool {
+/// Add one projected row under a row cap (and optional byte cap when no
+/// ORDER BY / SKIP post-pass will shrink the result), skipping a row DISTINCT
+/// already holds. Returns false once a cap is reached: the caller stops
+/// projecting. vals entries may be null; they project as "".
+fn rbAddRowCapped(rb: *ResultBuilder, d: *RbDistinct, vals: [*c]CStr, cap: c_int, byte_cap: ?usize) bool {
     var key: CStr = null;
     if (d.on) {
         for (0..cnt(rb.col_count)) |col| {
@@ -1463,15 +1463,13 @@ fn rbAddRowCapped(rb: *ResultBuilder, d: *RbDistinct, vals: [*c]CStr, cap: c_int
         if (if (found == KEY_INDEX_UNKNOWN) rbHoldsRow(rb, vals) else found >= 0) return true;
     }
     if (rb.row_count >= cap) return false;
-    if (rb.total_bytes > RESULT_BYTE_CEILING) {
-        rb.bytes_exceeded = true;
-        return false;
+    if (byte_cap) |bc| {
+        if (rb.total_bytes > bc) return false;
     }
     if (d.on) keyIndexAdd(&d.seen, key, rb.row_count);
     rbAddRow(rb, vals);
-    if (rb.total_bytes > RESULT_BYTE_CEILING) {
-        rb.bytes_exceeded = true;
-        return false;
+    if (byte_cap) |bc| {
+        if (rb.total_bytes > bc) return false;
     }
     return true;
 }
@@ -2395,7 +2393,7 @@ fn projectStarVar(b: *Binding, v: CStr, vals: [*c]CStr) void {
 /// avoid: it named variables the bindings no longer hold, found nothing for
 /// every one of them, and answered a full result of empty strings with no
 /// error.
-fn executeReturnStarAfterWith(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, rb: *ResultBuilder) void {
+fn executeReturnStarAfterWith(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, byte_cap: ?usize, rb: *ResultBuilder) void {
     const wc = q.with_clause;
     var name_bufs: [MAX_VARS][128]u8 = undefined;
     var cols: [MAX_VARS]CStr = undefined;
@@ -2411,14 +2409,14 @@ fn executeReturnStarAfterWith(q: *const Query, bindings: [*c]Binding, bind_count
             const vn = bindingGet(at(bindings, bi), cols[i]);
             vals[i] = if (vn) |n| orEmpty(n.name) else "";
         }
-        if (!rbAddRowCapped(rb, &seen, &vals, max_rows)) break;
+        if (!rbAddRowCapped(rb, &seen, &vals, max_rows, byte_cap)) break;
     }
     rbDistinctFree(&seen);
 }
 
-fn executeReturnStar(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, rb: *ResultBuilder) void {
+fn executeReturnStar(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, byte_cap: ?usize, rb: *ResultBuilder) void {
     if (q.with_clause != null) {
-        executeReturnStarAfterWith(q, bindings, bind_count, max_rows, rb);
+        executeReturnStarAfterWith(q, bindings, bind_count, max_rows, byte_cap, rb);
         return;
     }
     var vars: [32]CStr = undefined;
@@ -2428,7 +2426,7 @@ fn executeReturnStar(q: *const Query, bindings: [*c]Binding, bind_count: c_int, 
     for (0..cnt(bind_count)) |bi| {
         var vals: [128]CStr = undefined;
         for (0..vc) |v| projectStarVar(at(bindings, bi), vars[v], @as([*c]CStr, &vals) + v * NODE_COLS);
-        if (!rbAddRowCapped(rb, &seen, &vals, max_rows)) break;
+        if (!rbAddRowCapped(rb, &seen, &vals, max_rows, byte_cap)) break;
     }
     rbDistinctFree(&seen);
 }
@@ -2623,13 +2621,7 @@ fn executeReturnAgg(ret: *const ReturnClause, bindings: [*c]Binding, bind_count:
     }
     keyIndexFree(&groups);
 
-    for (0..ix(agg_count)) |a| {
-        retAggEmitRow(ret, at(aggs, a), rb);
-        if (rb.total_bytes > RESULT_BYTE_CEILING) {
-            rb.bytes_exceeded = true;
-            break;
-        }
-    }
+    for (0..ix(agg_count)) |a| retAggEmitRow(ret, at(aggs, a), rb);
     retAggFree(aggs, agg_count, ret.count);
 }
 
@@ -2669,9 +2661,9 @@ fn buildReturnColumns(rb: *ResultBuilder, ret: *const ReturnClause) void {
 }
 
 /// Execute simple (non-aggregate) RETURN projection.
-fn executeReturnSimple(ret: *const ReturnClause, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, rb: *ResultBuilder) void {
+fn executeReturnSimple(ret: *const ReturnClause, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, byte_cap: ?usize, rb: *ResultBuilder) void {
     var proj_cap = max_rows;
-    if (ret.limit > 0 and ret.order_key_count == 0 and ret.skip <= 0) {
+    if (ret.limit >= 0 and ret.order_key_count == 0 and ret.skip <= 0) {
         proj_cap = @min(ret.limit, RESULT_CEILING); // with DISTINCT, the cap counts distinct rows
     }
     var seen: RbDistinct = .{ .on = ret.distinct };
@@ -2679,7 +2671,7 @@ fn executeReturnSimple(ret: *const ReturnClause, bindings: [*c]Binding, bind_cou
         var vals: [MAX_COLS]CStr = undefined;
         var func_bufs: [MAX_COLS][PROP_BUF_SZ]u8 = undefined;
         for (0..cnt(ret.count)) |ci| vals[ci] = projectItem(at(bindings, bi), at(ret.items, ci), &func_bufs[ci]);
-        if (!rbAddRowCapped(rb, &seen, &vals, proj_cap)) break;
+        if (!rbAddRowCapped(rb, &seen, &vals, proj_cap, byte_cap)) break;
     }
     rbDistinctFree(&seen);
 }
@@ -2723,10 +2715,7 @@ fn executeDefaultProjection(pat0: *const c.cbm_pattern_t, bindings: [*c]Binding,
             vals[v * EDGE_COLS + 2] = if (n) |node| orEmpty(node.label) else "";
         }
         rbAddRow(rb, &vals);
-        if (rb.total_bytes > RESULT_BYTE_CEILING) {
-            rb.bytes_exceeded = true;
-            break;
-        }
+        if (rb.total_bytes > RESULT_BYTE_CEILING) break;
     }
 }
 
@@ -2964,18 +2953,20 @@ fn executeReturnClause(q: *const Query, ret: *const ReturnClause, bindings: [*c]
         }
     }
 
+    const has_post_pass = ret.order_key_count > 0 or ret.skip > 0;
+    const byte_cap: ?usize = if (has_post_pass) null else RESULT_BYTE_CEILING;
     if (ret.star) {
-        const star_cap: c_int = if (ret.limit > 0 and ret.order_key_count == 0 and ret.skip <= 0)
+        const star_cap: c_int = if (ret.limit >= 0 and !has_post_pass)
             @min(ret.limit, RESULT_CEILING)
         else
             max_rows;
-        executeReturnStar(q, bindings, bind_count, star_cap, rb);
+        executeReturnStar(q, bindings, bind_count, star_cap, byte_cap, rb);
     } else {
         buildReturnColumns(rb, ret);
         if (has_agg) {
             executeReturnAgg(ret, bindings, bind_count, rb);
         } else {
-            executeReturnSimple(ret, bindings, bind_count, max_rows, rb);
+            executeReturnSimple(ret, bindings, bind_count, max_rows, byte_cap, rb);
         }
     }
 
@@ -3374,14 +3365,9 @@ pub export fn cbm_cypher_execute(store: ?*Store, query: [*c]const u8, project: [
             out.*.@"error" = heapStrdup(OOM_ERROR);
             return NOT_FOUND;
         }
-        if (rb2.bytes_exceeded) rb.bytes_exceeded = true;
         // Concatenate rows from rb2 into rb
         for (0..cnt(rb2.row_count)) |i| {
-            if (rb.bytes_exceeded or rb.total_bytes > RESULT_BYTE_CEILING) {
-                rb.bytes_exceeded = true;
-                break;
-            }
-            if (q.*.union_all and rb.row_count >= RESULT_CEILING) break;
+            if (q.*.union_all and (rb.row_count >= RESULT_CEILING or rb.total_bytes > RESULT_BYTE_CEILING)) break;
             rbAddRow(&rb, rb2.rows[i]);
         }
         rbFree(&rb2);
@@ -3410,7 +3396,7 @@ pub export fn cbm_cypher_execute(store: ?*Store, query: [*c]const u8, project: [
         out.*.@"error" = heapStrdup("result exceeded 100k rows — use narrower filters or add LIMIT");
         return NOT_FOUND;
     }
-    if (rb.bytes_exceeded or rb.total_bytes > RESULT_BYTE_CEILING) {
+    if (rb.total_bytes > RESULT_BYTE_CEILING) {
         rbFree(&rb);
         parser.cbm_query_free(q);
         out.*.@"error" = heapStrdup("result exceeded 16 MiB byte limit — use narrower filters or add LIMIT");

@@ -5648,7 +5648,77 @@ TEST(cypher_exec_result_byte_ceiling_enforced) {
     ASSERT_EQ(r2.row_count, 5);
     cbm_cypher_result_free(&r2);
 
+    /* ORDER BY ... LIMIT 5 and SKIP ... LIMIT 5 materialize >16 MiB of
+     * intermediate rows before trimming to 5 rows; the ceiling applies to the
+     * returned result, not intermediates. */
+    cbm_cypher_result_t r3 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN * ORDER BY f.name LIMIT 5", "bytes", 0,
+                            &r3);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r3.row_count, 5);
+    cbm_cypher_result_free(&r3);
+
+    cbm_cypher_result_t r4 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN * SKIP 595 LIMIT 5", "bytes", 0, &r4);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r4.row_count, 5);
+    cbm_cypher_result_free(&r4);
+
     cbm_store_close(s);
+
+    /* Aggregation whose intermediate group rows exceed 16 MiB (4500 groups x
+     * ~4 KiB/row = ~18 MiB) must still succeed when LIMIT trims the output. */
+    cbm_store_t *sa = cbm_store_open_memory();
+    ASSERT_NOT_NULL(sa);
+    cbm_store_upsert_project(sa, "aggbytes", "/tmp/aggbytes");
+
+    enum { AGG_PAD = 500, AGG_ROWS = 4500 };
+    char agg_pad[AGG_PAD + 1];
+    memset(agg_pad, 'a', AGG_PAD);
+    agg_pad[AGG_PAD] = '\0';
+    char agg_name[AGG_PAD + 32];
+    char agg_qn[AGG_PAD + 32];
+    char agg_file[AGG_PAD + 32];
+
+    ASSERT_EQ(cbm_store_begin(sa), CBM_STORE_OK);
+    for (int i = 0; i < AGG_ROWS; i++) {
+        snprintf(agg_name, sizeof(agg_name), "fn_%05d_%s", i, agg_pad);
+        snprintf(agg_qn, sizeof(agg_qn), "aggbytes.fn_%05d_%s", i, agg_pad);
+        snprintf(agg_file, sizeof(agg_file), "src/f_%05d_%s.c", i, agg_pad);
+        cbm_node_t n = {.project = "aggbytes",
+                        .label = "Function",
+                        .name = agg_name,
+                        .qualified_name = agg_qn,
+                        .file_path = agg_file,
+                        .start_line = i + 1,
+                        .end_line = i + 1};
+        ASSERT_GT(cbm_store_upsert_node(sa, &n), 0);
+    }
+    ASSERT_EQ(cbm_store_commit(sa), CBM_STORE_OK);
+
+    const char *agg_q =
+        "MATCH (f:Function) RETURN f.name, f.qualified_name, f.file_path, "
+        "f.name AS n2, f.qualified_name AS q2, f.file_path AS fp2, "
+        "f.name AS n3, f.qualified_name AS q3, count(f) AS c ORDER BY c DESC LIMIT 5";
+    cbm_cypher_result_t r5 = {0};
+    rc = cbm_cypher_execute(sa, agg_q, "aggbytes", 0, &r5);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r5.row_count, 5);
+    cbm_cypher_result_free(&r5);
+
+    /* Without LIMIT, the same >16 MiB aggregate output is rejected. */
+    const char *agg_unbounded_q =
+        "MATCH (f:Function) RETURN f.name, f.qualified_name, f.file_path, "
+        "f.name AS n2, f.qualified_name AS q2, f.file_path AS fp2, "
+        "f.name AS n3, f.qualified_name AS q3, count(f) AS c";
+    cbm_cypher_result_t r6 = {0};
+    rc = cbm_cypher_execute(sa, agg_unbounded_q, "aggbytes", 0, &r6);
+    ASSERT_NEQ(rc, 0);
+    ASSERT_NOT_NULL(r6.error);
+    ASSERT_NOT_NULL(strstr(r6.error, "byte limit"));
+    cbm_cypher_result_free(&r6);
+
+    cbm_store_close(sa);
     PASS();
 }
 

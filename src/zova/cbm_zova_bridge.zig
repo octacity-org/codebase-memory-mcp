@@ -9,6 +9,8 @@ const compat = struct {
     const CBM_REG_ICASE: c_int = 2;
     const CBM_REG_NOSUB: c_int = 4;
     const CBM_REG_OK: c_int = 0;
+    // Keep in sync with CBM_REG_ETOOBIG and CBM_REG_ETOOBIG_REASON in
+    // src/foundation/compat_regex.h.
     const CBM_REG_ETOOBIG: c_int = 100;
     const CBM_REG_ETOOBIG_REASON: [*:0]const u8 =
         "regex pattern too large to compile: reduce nested {m,n} repetition or alternation";
