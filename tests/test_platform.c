@@ -3,9 +3,13 @@
  */
 #include "test_framework.h"
 #include "../src/foundation/compat.h" /* cbm_setenv / cbm_unsetenv (Windows-portable) */
+#include "../src/foundation/compat_regex.h"
+#include "../src/foundation/constants.h"
 #include "../src/foundation/platform.h"
 #include "../src/foundation/system_info_internal.h"
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -371,6 +375,198 @@ TEST(platform_env_long_refuses_what_it_cannot_read) {
     PASS();
 }
 
+/* ── compat_regex: compile-size guard (#127) ───────────────────── */
+
+static uint64_t regex_units_ere(const char *pattern) {
+    return cbm_regcomp_estimate_units(pattern, CBM_REG_EXTENDED);
+}
+
+static uint64_t regex_units_bre(const char *pattern) {
+    return cbm_regcomp_estimate_units(pattern, 0);
+}
+
+/* Writes "(a|b|c|...)" with `branches` one-letter alternatives into buf, which
+ * must hold 2 * branches + 2 bytes. */
+static void regex_one_letter_alternation(char *buf, int branches) {
+    char *w = buf;
+    *w++ = '(';
+    for (int i = 0; i < branches; i++) {
+        if (i) {
+            *w++ = '|';
+        }
+        *w++ = (char)('a' + i % 26);
+    }
+    *w++ = ')';
+    *w = '\0';
+}
+
+TEST(regex_compile_refuses_oversized_expansion) {
+    cbm_regex_t re;
+    /* 14^4 = 38,416 expanded atoms from 25 bytes: over the 32,768-unit budget. */
+    const char *nested = "((((a){14}){14}){14}){14}";
+    ASSERT_EQ(cbm_regcomp(&re, nested, CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_ETOOBIG);
+    ASSERT_EQ(cbm_regcomp(&re, nested, CBM_REG_EXTENDED), CBM_REG_ETOOBIG);
+    ASSERT_EQ(cbm_regcomp(&re, nested, CBM_REG_EXTENDED | CBM_REG_NOSUB | CBM_REG_ICASE),
+              CBM_REG_ETOOBIG);
+    /* Repeated alternation multiplies too: (16 + 16*16/8) x 255 x 3 = 36,720. */
+    ASSERT_EQ(cbm_regcomp(&re, "((a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p){255}){3}",
+                          CBM_REG_EXTENDED | CBM_REG_NOSUB),
+              CBM_REG_ETOOBIG);
+    /* Exact boundary: 509 branches = 32,894 refused; 508 = 32,766 accepted. */
+    char alts[2 * 509 + 2];
+    regex_one_letter_alternation(alts, 509);
+    ASSERT_EQ(regex_units_ere(alts), 32894);
+    ASSERT_EQ(cbm_regcomp(&re, alts, CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_ETOOBIG);
+    regex_one_letter_alternation(alts, 508);
+    ASSERT_EQ(regex_units_ere(alts), 32766);
+    ASSERT_LTE(regex_units_ere(alts), (uint64_t)CBM_REGEX_COMPILE_BUDGET_UNITS);
+    /* Saturating overflow instead of wrapping around. */
+    ASSERT_EQ(cbm_regcomp(&re, "(a{99999999999999999999}){99999999999999999999}",
+                          CBM_REG_EXTENDED | CBM_REG_NOSUB),
+              CBM_REG_ETOOBIG);
+    /* Deep group nesting beyond the tracked limit is refused. */
+    char deep[2 * 70 + 2];
+    memset(deep, '(', 70);
+    deep[70] = 'a';
+    memset(deep + 71, ')', 70);
+    deep[141] = '\0';
+    ASSERT_EQ(cbm_regcomp(&re, deep, CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_ETOOBIG);
+    PASS();
+}
+
+TEST(regex_compile_accepts_expansion_under_budget) {
+    cbm_regex_t re;
+    ASSERT_EQ(regex_units_ere("((((a){13}){13}){13}){13}"), 28561);
+    ASSERT_EQ(cbm_regcomp(&re, "((((a){13}){13}){13}){13}", CBM_REG_EXTENDED | CBM_REG_NOSUB),
+              CBM_REG_OK);
+    char *subject = malloc(28561 + 1);
+    ASSERT_NOT_NULL(subject);
+    memset(subject, 'a', 28561);
+    subject[28561] = '\0';
+    ASSERT_EQ(cbm_regexec(&re, subject, 0, NULL, 0), CBM_REG_OK);
+    subject[28560] = '\0';
+    ASSERT_EQ(cbm_regexec(&re, subject, 0, NULL, 0), CBM_REG_NOMATCH);
+    free(subject);
+    cbm_regfree(&re);
+    PASS();
+}
+
+TEST(regex_compile_refuses_overlong_pattern) {
+    cbm_regex_t re;
+    char *pattern = malloc(CBM_REGEX_PATTERN_MAX_BYTES + 2);
+    ASSERT_NOT_NULL(pattern);
+    memset(pattern, 'a', CBM_REGEX_PATTERN_MAX_BYTES + 1);
+    pattern[CBM_REGEX_PATTERN_MAX_BYTES + 1] = '\0';
+    ASSERT_EQ(cbm_regcomp(&re, pattern, CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_ETOOBIG);
+    pattern[CBM_REGEX_PATTERN_MAX_BYTES] = '\0';
+    ASSERT_EQ(cbm_regcomp(&re, pattern, CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_OK);
+    cbm_regfree(&re);
+    free(pattern);
+    PASS();
+}
+
+TEST(regex_compile_accepts_ordinary_intervals) {
+    static const char *const patterns[] = {
+        "[a-z]{1,64}",
+        ".{0,255}",
+        "(\\w{1,100}){1,20}",
+        "(foo|bar|baz){2,5}",
+        "^[A-Za-z_][A-Za-z0-9_]{0,255}$",
+        "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+        "Depends\\(([A-Za-z_][A-Za-z0-9_.]*)",
+        "^(ENV|ARG)[[:space:]]+([A-Za-z0-9_]+)[= ](.*)",
+        "(default|value)[[:space:]]*=[[:space:]]*\"(https?://[^\"]+)\"",
+        "(export[[:space:]]+)?([A-Za-z0-9_]+)=[\"']?(https?://[^ \t\"']+)",
+        ".*Order.*",
+        "^src/",
+        "^no_such_dir/",
+        "/api/.*",
+        "^design/",
+    };
+    cbm_regex_t re;
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        int rc = cbm_regcomp(&re, patterns[i], CBM_REG_EXTENDED | CBM_REG_NOSUB);
+        ASSERT_EQ(rc, CBM_REG_OK);
+        cbm_regfree(&re);
+    }
+
+    static const char *const prefixes[] = {"parse", "emit", "visit", "bind", "scan"};
+    char names[CBM_SZ_4K];
+    char *w = names;
+    *w++ = '(';
+    for (int i = 0; i < 400; i++) {
+        w += snprintf(w, (size_t)(names + sizeof(names) - w), "%s%s_%03d", i ? "|" : "",
+                      prefixes[i % 5], i);
+    }
+    *w++ = ')';
+    *w = '\0';
+    ASSERT_LTE(strlen(names), (size_t)CBM_REGEX_PATTERN_MAX_BYTES);
+    ASSERT_GTE(regex_units_ere(names), (uint64_t)20000);
+    ASSERT_LTE(regex_units_ere(names), (uint64_t)CBM_REGEX_COMPILE_BUDGET_UNITS);
+    ASSERT_EQ(cbm_regcomp(&re, names, CBM_REG_EXTENDED | CBM_REG_NOSUB | CBM_REG_ICASE),
+              CBM_REG_OK);
+    ASSERT_EQ(cbm_regexec(&re, "Bind_123", 0, NULL, 0), CBM_REG_OK);
+    ASSERT_EQ(cbm_regexec(&re, "bind_400", 0, NULL, 0), CBM_REG_NOMATCH);
+    cbm_regfree(&re);
+
+    static const char *const long_prefixes[] = {"compute_checksum", "validate_request",
+                                                "serialize_record", "normalize_header",
+                                                "dispatch_message"};
+    const size_t long_cap = 400 * 21 + 3;
+    char *long_names = malloc(long_cap);
+    ASSERT_NOT_NULL(long_names);
+    w = long_names;
+    *w++ = '(';
+    for (int i = 0; i < 400; i++) {
+        w += snprintf(w, long_cap - (size_t)(w - long_names), "%s%s_%03d", i ? "|" : "",
+                      long_prefixes[i % 5], i);
+    }
+    *w++ = ')';
+    *w = '\0';
+    ASSERT_EQ(strlen(long_names), 8401);
+    ASSERT_EQ(regex_units_ere(long_names), 28000);
+    ASSERT_EQ(cbm_regcomp(&re, long_names, CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_OK);
+    ASSERT_EQ(cbm_regexec(&re, "normalize_header_123", 0, NULL, 0), CBM_REG_OK);
+    ASSERT_EQ(cbm_regexec(&re, "normalize_header_400", 0, NULL, 0), CBM_REG_NOMATCH);
+    cbm_regfree(&re);
+    free(long_names);
+
+    ASSERT_LTE(regex_units_ere(".{0,500}"), (uint64_t)CBM_REGEX_COMPILE_BUDGET_UNITS);
+#ifdef __linux__
+    ASSERT_EQ(cbm_regcomp(&re, ".{0,500}", CBM_REG_EXTENDED | CBM_REG_NOSUB), CBM_REG_OK);
+    cbm_regfree(&re);
+#endif
+    PASS();
+}
+
+TEST(regex_estimate_counts_brackets_and_escapes_literally) {
+    ASSERT_EQ(regex_units_ere("[{]{2}"), 2);
+    ASSERT_EQ(regex_units_ere("\\{"), 1);
+    ASSERT_EQ(regex_units_ere("a\\{2\\}"), 4);
+    ASSERT_EQ(regex_units_ere("[]a]{2}"), 2);
+    ASSERT_EQ(regex_units_ere("[^]a]{3}"), 3);
+    ASSERT_EQ(regex_units_ere("[[:alpha:]]{4}"), 4);
+    ASSERT_EQ(regex_units_ere("[a-z{3}]"), 1);
+    ASSERT_EQ(regex_units_ere("a{"), 2);
+    ASSERT_EQ(regex_units_ere("a{2"), 3);
+    ASSERT_EQ(regex_units_ere("a{x}"), 4);
+    ASSERT_EQ(regex_units_ere("a{2}"), 2);
+    ASSERT_EQ(regex_units_ere("a{2,}"), 2);
+    ASSERT_EQ(regex_units_ere("a{,3}"), 3);
+    ASSERT_EQ(regex_units_ere("a{2,5}"), 5);
+    ASSERT_EQ(regex_units_ere("a*b+c?"), 3);
+    ASSERT_EQ(regex_units_ere("a{3}{3}"), 9);
+    ASSERT_EQ(regex_units_ere("(ab){3}"), 6);
+    ASSERT_EQ(regex_units_ere("((ab){3}){4}"), 24);
+    ASSERT_EQ(regex_units_ere("a|b|c|d"), 4 + 2);
+    ASSERT_EQ(regex_units_ere("(a|b|c|d){10}"), 60);
+    ASSERT_EQ(regex_units_bre("a{2}"), 4);
+    ASSERT_EQ(regex_units_bre("a\\{2\\}"), 2);
+    ASSERT_EQ(regex_units_bre("\\(ab\\)\\{3\\}"), 6);
+    ASSERT_EQ(regex_units_bre("(ab){3}"), 7);
+    PASS();
+}
+
 SUITE(platform) {
     RUN_TEST(platform_now_ns);
     RUN_TEST(platform_now_ms);
@@ -386,6 +582,11 @@ SUITE(platform) {
     RUN_TEST(platform_default_workers_env_unset);
     RUN_TEST(platform_env_long_reads_a_clean_number);
     RUN_TEST(platform_env_long_refuses_what_it_cannot_read);
+    RUN_TEST(regex_compile_refuses_oversized_expansion);
+    RUN_TEST(regex_compile_accepts_expansion_under_budget);
+    RUN_TEST(regex_compile_refuses_overlong_pattern);
+    RUN_TEST(regex_compile_accepts_ordinary_intervals);
+    RUN_TEST(regex_estimate_counts_brackets_and_escapes_literally);
 #ifdef __linux__
     RUN_TEST(cgroup_v2_cpu_quota);
     RUN_TEST(cgroup_v2_cpu_quota_rounds_up);

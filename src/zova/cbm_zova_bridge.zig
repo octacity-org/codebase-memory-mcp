@@ -9,6 +9,11 @@ const compat = struct {
     const CBM_REG_ICASE: c_int = 2;
     const CBM_REG_NOSUB: c_int = 4;
     const CBM_REG_OK: c_int = 0;
+    // Keep in sync with CBM_REG_ETOOBIG and CBM_REG_ETOOBIG_REASON in
+    // src/foundation/compat_regex.h.
+    const CBM_REG_ETOOBIG: c_int = 100;
+    const CBM_REG_ETOOBIG_REASON: [*:0]const u8 =
+        "regex pattern too large to compile: reduce nested {m,n} repetition or alternation";
     const cbm_regex_t = extern struct { bytes: [256]u8 };
     extern fn cbm_regcomp(r: *cbm_regex_t, pattern: [*:0]const u8, flags: c_int) c_int;
     extern fn cbm_regexec(r: *const cbm_regex_t, str: [*:0]const u8, nmatch: c_int, matches: ?*anyopaque, eflags: c_int) c_int;
@@ -306,8 +311,13 @@ fn regexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value,
     var re: compat.cbm_regex_t = undefined;
     const flags: c_int = compat.CBM_REG_EXTENDED | compat.CBM_REG_NOSUB |
         if (case_insensitive) compat.CBM_REG_ICASE else 0;
-    if (compat.cbm_regcomp(&re, @ptrCast(pattern_raw), flags) != compat.CBM_REG_OK) {
-        c.sqlite3_result_error(context, "invalid regex", -1);
+    const rc = compat.cbm_regcomp(&re, @ptrCast(pattern_raw), flags);
+    if (rc != compat.CBM_REG_OK) {
+        c.sqlite3_result_error(
+            context,
+            if (rc == compat.CBM_REG_ETOOBIG) compat.CBM_REG_ETOOBIG_REASON else "invalid regex",
+            -1,
+        );
         return;
     }
     defer compat.cbm_regfree(&re);

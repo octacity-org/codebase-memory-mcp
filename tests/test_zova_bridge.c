@@ -122,6 +122,9 @@ TEST(zova_bridge_regex_matches_cbm_examples) {
     char err[128];
     ASSERT_EQ(cbm_zova_bridge_invalid_regex_smoke(fx.zova_path, err, sizeof(err)), 0);
     ASSERT_NOT_NULL(strstr(err, "invalid regex"));
+    ASSERT_NEQ(
+        cbm_zova_bridge_regex_smoke(fx.zova_path, "((((a){14}){14}){14}){14}", "aaaa", 0, &matched),
+        0);
     bridge_fixture_cleanup(&fx);
     PASS();
 }

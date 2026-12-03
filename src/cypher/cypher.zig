@@ -396,19 +396,39 @@ fn resolveConditionValue(cond: *const Cond, b: *Binding) CStr {
     return if (n.name != null) n.name else "";
 }
 
-fn regexMatches(pattern: CStr, s: CStr) ?bool {
+/// Set when an `=~` or inline-property pattern was refused by the regex
+/// wrapper's compile-size guard during the CURRENT execution; cbm_cypher_execute
+/// turns it into result->warning so an empty result can be told from "no such
+/// name". Reset at the start of every execution.
+threadlocal var regex_refused = false;
+
+const RegexMatch = enum { matched, no_match, invalid, too_big };
+
+fn regexMatch(pattern: CStr, s: CStr) RegexMatch {
     var re: c.cbm_regex_t = undefined;
-    if (c.cbm_regcomp(&re, pattern, c.CBM_REG_EXTENDED | c.CBM_REG_NOSUB) != 0) return null;
+    const comp_rc = c.cbm_regcomp(&re, pattern, c.CBM_REG_EXTENDED | c.CBM_REG_NOSUB);
+    if (comp_rc != 0) {
+        return if (comp_rc == c.CBM_REG_ETOOBIG) .too_big else .invalid;
+    }
     const rc = c.cbm_regexec(&re, s, 0, null, 0);
     c.cbm_regfree(&re);
-    return rc == 0;
+    return if (rc == 0) .matched else .no_match;
 }
 
 /// Evaluate a comparison operator between actual and expected strings.
 fn evalComparisonOp(op: CStr, actual: CStr, expected: CStr) bool {
     if (eql(op, "=")) return eql(actual, expected);
     if (eql(op, "<>")) return !eql(actual, expected);
-    if (eql(op, "=~")) return regexMatches(expected, actual) orelse false;
+    if (eql(op, "=~")) {
+        return switch (regexMatch(expected, actual)) {
+            .matched => true,
+            .too_big => {
+                regex_refused = true;
+                return false;
+            },
+            .no_match, .invalid => false,
+        };
+    }
     if (eql(op, "CONTAINS")) return c.strstr(actual, expected) != null;
     if (eql(op, "STARTS WITH")) return c.strncmp(actual, expected, c.strlen(expected)) == 0;
     if (eql(op, "ENDS WITH")) {
@@ -563,10 +583,16 @@ fn looksLikeRegex(s: CStr) bool {
 fn checkInlineProps(n: *const Node, props: [*c]const c.cbm_prop_filter_t, count: c_int, store: ?*Store) bool {
     for (0..cnt(count)) |i| {
         const actual = nodeProp(n, props[i].key, store);
-        const matched = if (looksLikeRegex(props[i].value))
-            regexMatches(props[i].value, actual) orelse eql(actual, props[i].value)
-        else
-            eql(actual, props[i].value);
+        const matched = if (looksLikeRegex(props[i].value)) switch (regexMatch(props[i].value, actual)) {
+            .matched => true,
+            .no_match => false,
+            .invalid => eql(actual, props[i].value),
+            .too_big => blk: {
+                if (eql(actual, props[i].value)) break :blk true;
+                regex_refused = true;
+                break :blk false;
+            },
+        } else eql(actual, props[i].value);
         if (!matched) return false;
     }
     return true;
@@ -580,6 +606,7 @@ const ResultBuilder = struct {
     row_cap: c_int = 0,
     columns: [*c]CStr = null,
     col_count: c_int = 0,
+    total_bytes: usize = 0,
 };
 
 fn rbInit(rb: *ResultBuilder) void {
@@ -600,7 +627,9 @@ fn rbAddRow(rb: *ResultBuilder, values: [*c]const CStr) void {
     }
     const row = mallocN(CStr, if (rb.col_count > 0) ix(rb.col_count) else 1);
     for (0..cnt(rb.col_count)) |i| {
-        row[i] = heapStrdup(if (values[i] != null) values[i] else "");
+        const s: CStr = if (values[i] != null) values[i] else "";
+        rb.total_bytes +|= c.strlen(s);
+        row[i] = heapStrdup(s);
     }
     rb.rows[ix(rb.row_count)] = row;
     rb.row_count += 1;
@@ -613,10 +642,10 @@ fn rowFree(row: Row, cols: c_int) void {
 
 // ── Main execution ─────────────────────────────────────────────────
 
-/// Hard ceiling: queries returning more than this trigger an error instead of
-/// data. Prevents accidental multi-GB JSON payloads from an unbounded
-/// MATCH (n) RETURN n.
+/// Hard ceilings: queries returning more rows or bytes than these trigger an
+/// error instead of data, independent of the caller's LIMIT or max_rows.
 const RESULT_CEILING = 100000;
+const RESULT_BYTE_CEILING: usize = 16 * 1024 * 1024;
 
 // Wall-clock execution deadline (upstream 6bd11ffb, #601). The row ceiling
 // only fires once rows exist, but an unbounded OPTIONAL MATCH or a GROUP BY
@@ -1326,7 +1355,10 @@ fn rbApplyOrderBy(rb: *ResultBuilder, ret: *const ReturnClause) void {
 }
 
 fn rbFreeRow(rb: *ResultBuilder, i: usize) void {
-    for (0..cnt(rb.col_count)) |col| strFree(at(rb.rows[i], col));
+    for (0..cnt(rb.col_count)) |col| {
+        if (rb.rows[i][col] != null) rb.total_bytes -|= c.strlen(rb.rows[i][col]);
+        strFree(at(rb.rows[i], col));
+    }
     c.free(@ptrCast(rb.rows[i]));
 }
 
@@ -1415,10 +1447,11 @@ fn rbHoldsRow(rb: *const ResultBuilder, vals: [*c]const CStr) bool {
     return false;
 }
 
-/// Add one projected row under a row cap, skipping a row DISTINCT already
-/// holds. Returns false once a new row arrives with the cap full: the caller
-/// stops projecting. vals entries may be null; they project as "".
-fn rbAddRowCapped(rb: *ResultBuilder, d: *RbDistinct, vals: [*c]CStr, cap: c_int) bool {
+/// Add one projected row under a row cap (and optional byte cap when no
+/// ORDER BY / SKIP post-pass will shrink the result), skipping a row DISTINCT
+/// already holds. Returns false once a cap is reached: the caller stops
+/// projecting. vals entries may be null; they project as "".
+fn rbAddRowCapped(rb: *ResultBuilder, d: *RbDistinct, vals: [*c]CStr, cap: c_int, byte_cap: ?usize) bool {
     var key: CStr = null;
     if (d.on) {
         for (0..cnt(rb.col_count)) |col| {
@@ -1430,8 +1463,14 @@ fn rbAddRowCapped(rb: *ResultBuilder, d: *RbDistinct, vals: [*c]CStr, cap: c_int
         if (if (found == KEY_INDEX_UNKNOWN) rbHoldsRow(rb, vals) else found >= 0) return true;
     }
     if (rb.row_count >= cap) return false;
+    if (byte_cap) |bc| {
+        if (rb.total_bytes > bc) return false;
+    }
     if (d.on) keyIndexAdd(&d.seen, key, rb.row_count);
     rbAddRow(rb, vals);
+    if (byte_cap) |bc| {
+        if (rb.total_bytes > bc) return false;
+    }
     return true;
 }
 
@@ -2354,7 +2393,7 @@ fn projectStarVar(b: *Binding, v: CStr, vals: [*c]CStr) void {
 /// avoid: it named variables the bindings no longer hold, found nothing for
 /// every one of them, and answered a full result of empty strings with no
 /// error.
-fn executeReturnStarAfterWith(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, rb: *ResultBuilder) void {
+fn executeReturnStarAfterWith(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, byte_cap: ?usize, rb: *ResultBuilder) void {
     const wc = q.with_clause;
     var name_bufs: [MAX_VARS][128]u8 = undefined;
     var cols: [MAX_VARS]CStr = undefined;
@@ -2370,14 +2409,14 @@ fn executeReturnStarAfterWith(q: *const Query, bindings: [*c]Binding, bind_count
             const vn = bindingGet(at(bindings, bi), cols[i]);
             vals[i] = if (vn) |n| orEmpty(n.name) else "";
         }
-        if (!rbAddRowCapped(rb, &seen, &vals, max_rows)) break;
+        if (!rbAddRowCapped(rb, &seen, &vals, max_rows, byte_cap)) break;
     }
     rbDistinctFree(&seen);
 }
 
-fn executeReturnStar(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, rb: *ResultBuilder) void {
+fn executeReturnStar(q: *const Query, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, byte_cap: ?usize, rb: *ResultBuilder) void {
     if (q.with_clause != null) {
-        executeReturnStarAfterWith(q, bindings, bind_count, max_rows, rb);
+        executeReturnStarAfterWith(q, bindings, bind_count, max_rows, byte_cap, rb);
         return;
     }
     var vars: [32]CStr = undefined;
@@ -2387,7 +2426,7 @@ fn executeReturnStar(q: *const Query, bindings: [*c]Binding, bind_count: c_int, 
     for (0..cnt(bind_count)) |bi| {
         var vals: [128]CStr = undefined;
         for (0..vc) |v| projectStarVar(at(bindings, bi), vars[v], @as([*c]CStr, &vals) + v * NODE_COLS);
-        if (!rbAddRowCapped(rb, &seen, &vals, max_rows)) break;
+        if (!rbAddRowCapped(rb, &seen, &vals, max_rows, byte_cap)) break;
     }
     rbDistinctFree(&seen);
 }
@@ -2622,17 +2661,17 @@ fn buildReturnColumns(rb: *ResultBuilder, ret: *const ReturnClause) void {
 }
 
 /// Execute simple (non-aggregate) RETURN projection.
-fn executeReturnSimple(ret: *const ReturnClause, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, rb: *ResultBuilder) void {
+fn executeReturnSimple(ret: *const ReturnClause, bindings: [*c]Binding, bind_count: c_int, max_rows: c_int, byte_cap: ?usize, rb: *ResultBuilder) void {
     var proj_cap = max_rows;
-    if (ret.limit > 0 and ret.order_key_count == 0 and ret.skip <= 0) {
-        proj_cap = ret.limit; // with DISTINCT, the cap counts distinct rows
+    if (ret.limit >= 0 and ret.order_key_count == 0 and ret.skip <= 0) {
+        proj_cap = @min(ret.limit, RESULT_CEILING); // with DISTINCT, the cap counts distinct rows
     }
     var seen: RbDistinct = .{ .on = ret.distinct };
     for (0..cnt(bind_count)) |bi| {
         var vals: [MAX_COLS]CStr = undefined;
         var func_bufs: [MAX_COLS][PROP_BUF_SZ]u8 = undefined;
         for (0..cnt(ret.count)) |ci| vals[ci] = projectItem(at(bindings, bi), at(ret.items, ci), &func_bufs[ci]);
-        if (!rbAddRowCapped(rb, &seen, &vals, proj_cap)) break;
+        if (!rbAddRowCapped(rb, &seen, &vals, proj_cap, byte_cap)) break;
     }
     rbDistinctFree(&seen);
 }
@@ -2676,6 +2715,7 @@ fn executeDefaultProjection(pat0: *const c.cbm_pattern_t, bindings: [*c]Binding,
             vals[v * EDGE_COLS + 2] = if (n) |node| orEmpty(node.label) else "";
         }
         rbAddRow(rb, &vals);
+        if (rb.total_bytes > RESULT_BYTE_CEILING) break;
     }
 }
 
@@ -2913,14 +2953,20 @@ fn executeReturnClause(q: *const Query, ret: *const ReturnClause, bindings: [*c]
         }
     }
 
+    const has_post_pass = ret.order_key_count > 0 or ret.skip > 0;
+    const byte_cap: ?usize = if (has_post_pass) null else RESULT_BYTE_CEILING;
     if (ret.star) {
-        executeReturnStar(q, bindings, bind_count, max_rows, rb);
+        const star_cap: c_int = if (ret.limit >= 0 and !has_post_pass)
+            @min(ret.limit, RESULT_CEILING)
+        else
+            max_rows;
+        executeReturnStar(q, bindings, bind_count, star_cap, byte_cap, rb);
     } else {
         buildReturnColumns(rb, ret);
         if (has_agg) {
             executeReturnAgg(ret, bindings, bind_count, rb);
         } else {
-            executeReturnSimple(ret, bindings, bind_count, max_rows, rb);
+            executeReturnSimple(ret, bindings, bind_count, max_rows, byte_cap, rb);
         }
     }
 
@@ -2928,7 +2974,7 @@ fn executeReturnClause(q: *const Query, ret: *const ReturnClause, bindings: [*c]
     // aggregate rows still need the post-pass.
     if (ret.distinct and has_agg) rbApplyDistinct(rb);
     rbApplyOrderBy(rb, ret);
-    rbApplySkipLimit(rb, ret.skip, if (ret.limit >= 0) ret.limit else max_rows);
+    rbApplySkipLimit(rb, ret.skip, if (ret.limit >= 0) @min(ret.limit, RESULT_CEILING) else max_rows);
 }
 
 fn varIs(name: CStr, v: CStr) bool {
@@ -2977,7 +3023,11 @@ fn executeSingle(store: ?*Store, q: *const Query, project: CStr, max_rows: c_int
 
     // Build initial bindings with early WHERE
     var bind_cap: c_int = if (scan_count > max_rows) scan_count else if (max_rows > 0) max_rows else 1;
-    var bindings = mallocN(Binding, ix(bind_cap + 1));
+    var bindings = mallocN(Binding, @as(usize, @intCast(bind_cap)) + 1);
+    if (bindings == null) {
+        c.cbm_store_free_nodes(scanned, scan_count);
+        return NOT_FOUND; // initial binding array refused
+    }
     var bind_count: c_int = 0;
     var var_name: CStr = if (pat0.nodes[0].variable != null) pat0.nodes[0].variable else ANON_HEAD_VAR;
     const late_where = q.where != null and (pat0.rel_count > 0 or q.pattern_count > 1);
@@ -3273,8 +3323,11 @@ pub export fn cbm_cypher_execute(store: ?*Store, query: [*c]const u8, project: [
     out.* = std.mem.zeroes(c.cbm_cypher_result_t);
     depth_clamped = 0;
     trail_truncated = 0;
+    regex_refused = false;
     deadlineArm(); // start the wall-clock budget for this query
-    const max_rows: c_int = if (max_rows_arg <= 0) RESULT_CEILING else max_rows_arg;
+    // max_rows sizes the initial binding array: non-positive means the ceiling,
+    // and nothing above the ceiling is ever materialized anyway.
+    const max_rows: c_int = if (max_rows_arg <= 0 or max_rows_arg > RESULT_CEILING) RESULT_CEILING else max_rows_arg;
 
     var q: [*c]Query = null;
     var err: [*c]u8 = null;
@@ -3313,7 +3366,10 @@ pub export fn cbm_cypher_execute(store: ?*Store, query: [*c]const u8, project: [
             return NOT_FOUND;
         }
         // Concatenate rows from rb2 into rb
-        for (0..cnt(rb2.row_count)) |i| rbAddRow(&rb, rb2.rows[i]);
+        for (0..cnt(rb2.row_count)) |i| {
+            if (q.*.union_all and (rb.row_count >= RESULT_CEILING or rb.total_bytes > RESULT_BYTE_CEILING)) break;
+            rbAddRow(&rb, rb2.rows[i]);
+        }
         rbFree(&rb2);
     }
 
@@ -3333,11 +3389,17 @@ pub export fn cbm_cypher_execute(store: ?*Store, query: [*c]const u8, project: [
         return NOT_FOUND;
     }
 
-    // Check ceiling
+    // Check row and byte ceilings
     if (rb.row_count >= RESULT_CEILING) {
         rbFree(&rb);
         parser.cbm_query_free(q);
         out.*.@"error" = heapStrdup("result exceeded 100k rows — use narrower filters or add LIMIT");
+        return NOT_FOUND;
+    }
+    if (rb.total_bytes > RESULT_BYTE_CEILING) {
+        rbFree(&rb);
+        parser.cbm_query_free(q);
+        out.*.@"error" = heapStrdup("result exceeded 16 MiB byte limit — use narrower filters or add LIMIT");
         return NOT_FOUND;
     }
 
@@ -3345,17 +3407,24 @@ pub export fn cbm_cypher_execute(store: ?*Store, query: [*c]const u8, project: [
     out.*.col_count = rb.col_count;
     out.*.rows = rb.rows;
     out.*.row_count = rb.row_count;
+    var wbuf: [512]u8 = undefined;
+    var wlen: usize = 0;
     if (depth_clamped > 0 or trail_truncated != 0) {
-        var wbuf: [256]u8 = undefined;
         if (depth_clamped > 0 and trail_truncated != 0) {
-            _ = bprint(&wbuf, "variable-length hop range clamped to the engine ceiling ({d}) and " ++
+            wlen = bprint(&wbuf, "variable-length hop range clamped to the engine ceiling ({d}) and " ++
                 "traversal budget was exhausted — results may be partial", .{depth_clamped});
         } else if (depth_clamped > 0) {
-            _ = bprint(&wbuf, "variable-length hop range clamped to the engine ceiling ({d}) — an empty " ++
+            wlen = bprint(&wbuf, "variable-length hop range clamped to the engine ceiling ({d}) — an empty " ++
                 "result may mean \"clamped\", not \"no such path\"", .{depth_clamped});
         } else {
-            _ = bprint(&wbuf, "variable-length traversal budget was exhausted — results may be partial", .{});
+            wlen = bprint(&wbuf, "variable-length traversal budget was exhausted — results may be partial", .{});
         }
+    }
+    if (regex_refused) {
+        const sep: []const u8 = if (wlen > 0) "; " else "";
+        wlen += bprint(wbuf[wlen..], "{s}a =~ or property {s} — the comparison matched nothing", .{ sep, c.CBM_REG_ETOOBIG_REASON });
+    }
+    if (wlen > 0) {
         out.*.warning = heapStrdup(&wbuf);
     }
 

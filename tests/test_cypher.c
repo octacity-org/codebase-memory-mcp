@@ -8,6 +8,7 @@
 #include <cypher/cypher.h>
 #include "foundation/compat_thread.h" /* cbm_thread_create: bounded query stack */
 #include <store/store.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1441,6 +1442,50 @@ TEST(cypher_exec_where_regex) {
     ASSERT_EQ(r.row_count, 3); /* HandleOrder, ValidateOrder, SubmitOrder */
 
     cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* #127: an over-budget `=~` pattern is refused before the platform compiler
+ * expands it; the comparison matches nothing, result->warning names the reason,
+ * and subsequent queries answer normally. */
+TEST(cypher_exec_where_regex_oversized_pattern_matches_nothing) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+
+    char query[1200];
+    char *w = query;
+    w += snprintf(w, sizeof(query), "MATCH (f:Function) WHERE f.name =~ \"(.");
+    for (int i = 0; i < 508; i++) {
+        *w++ = '|';
+        *w++ = (char)('a' + i % 26);
+    }
+    snprintf(w, (size_t)(query + sizeof(query) - w), ")\"");
+
+    int rc = cbm_cypher_execute(s, query, "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 0);
+    ASSERT_NOT_NULL(r.warning);
+    ASSERT_NOT_NULL(strstr(r.warning, "too large to compile"));
+    cbm_cypher_result_free(&r);
+
+    cbm_cypher_result_t r2 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Order.*\"", "test", 0, &r2);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r2.row_count, 3);
+    ASSERT_NULL(r2.warning);
+    cbm_cypher_result_free(&r2);
+
+    /* Inline property regex over budget also matches nothing and warns. */
+    cbm_cypher_result_t r3 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function {name: \"((((a){14}){14}){14}){14}\"})", "test",
+                            0, &r3);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r3.row_count, 0);
+    ASSERT_NOT_NULL(r3.warning);
+    ASSERT_NOT_NULL(strstr(r3.warning, "too large to compile"));
+    cbm_cypher_result_free(&r3);
+
     cbm_store_close(s);
     PASS();
 }
@@ -5547,6 +5592,158 @@ TEST(cypher_fifty_union_branches) {
 
 /* ══════════════════════════════════════════════════════════════════ */
 
+/* #127: Cypher results enforce a hard byte ceiling independent of the caller's
+ * LIMIT, even when row_count is well below the 100k row ceiling. */
+TEST(cypher_exec_result_byte_ceiling_enforced) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "bytes", "/tmp/bytes");
+
+    enum { FIELD_LEN = 10000, BIG_ROWS = 600 }; /* 600 * 30 KB = ~18 MB > 16 MiB */
+    char *pad = malloc(FIELD_LEN + 1);
+    ASSERT_NOT_NULL(pad);
+    memset(pad, 'x', FIELD_LEN);
+    pad[FIELD_LEN] = '\0';
+
+    char *name_buf = malloc(FIELD_LEN + 32);
+    char *qn_buf = malloc(FIELD_LEN + 32);
+    char *file_buf = malloc(FIELD_LEN + 32);
+    ASSERT_NOT_NULL(name_buf);
+    ASSERT_NOT_NULL(qn_buf);
+    ASSERT_NOT_NULL(file_buf);
+
+    ASSERT_EQ(cbm_store_begin(s), CBM_STORE_OK);
+    for (int i = 0; i < BIG_ROWS; i++) {
+        snprintf(name_buf, FIELD_LEN + 32, "fn_%04d_%s", i, pad);
+        snprintf(qn_buf, FIELD_LEN + 32, "bytes.m.fn_%04d_%s", i, pad);
+        snprintf(file_buf, FIELD_LEN + 32, "src/f_%04d_%s.c", i, pad);
+        cbm_node_t n = {.project = "bytes",
+                        .label = "Function",
+                        .name = name_buf,
+                        .qualified_name = qn_buf,
+                        .file_path = file_buf,
+                        .start_line = i + 1,
+                        .end_line = i + 1};
+        ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
+    }
+    ASSERT_EQ(cbm_store_commit(s), CBM_STORE_OK);
+
+    free(pad);
+    free(name_buf);
+    free(qn_buf);
+    free(file_buf);
+
+    /* Large caller LIMIT cannot bypass the hard 16 MiB byte ceiling. */
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN * LIMIT 10000", "bytes", 0, &r);
+    ASSERT_NEQ(rc, 0);
+    ASSERT_NOT_NULL(r.error);
+    ASSERT_NOT_NULL(strstr(r.error, "byte limit"));
+    cbm_cypher_result_free(&r);
+
+    /* A small LIMIT stays well under the byte ceiling and succeeds. */
+    cbm_cypher_result_t r2 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN * LIMIT 5", "bytes", 0, &r2);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r2.row_count, 5);
+    cbm_cypher_result_free(&r2);
+
+    /* ORDER BY ... LIMIT 5 and SKIP ... LIMIT 5 materialize >16 MiB of
+     * intermediate rows before trimming to 5 rows; the ceiling applies to the
+     * returned result, not intermediates. */
+    cbm_cypher_result_t r3 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN * ORDER BY f.name LIMIT 5", "bytes", 0,
+                            &r3);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r3.row_count, 5);
+    cbm_cypher_result_free(&r3);
+
+    cbm_cypher_result_t r4 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN * SKIP 595 LIMIT 5", "bytes", 0, &r4);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r4.row_count, 5);
+    cbm_cypher_result_free(&r4);
+
+    cbm_store_close(s);
+
+    /* Aggregation whose intermediate group rows exceed 16 MiB (4500 groups x
+     * ~4 KiB/row = ~18 MiB) must still succeed when LIMIT trims the output. */
+    cbm_store_t *sa = cbm_store_open_memory();
+    ASSERT_NOT_NULL(sa);
+    cbm_store_upsert_project(sa, "aggbytes", "/tmp/aggbytes");
+
+    enum { AGG_PAD = 500, AGG_ROWS = 4500 };
+    char agg_pad[AGG_PAD + 1];
+    memset(agg_pad, 'a', AGG_PAD);
+    agg_pad[AGG_PAD] = '\0';
+    char agg_name[AGG_PAD + 32];
+    char agg_qn[AGG_PAD + 32];
+    char agg_file[AGG_PAD + 32];
+
+    ASSERT_EQ(cbm_store_begin(sa), CBM_STORE_OK);
+    for (int i = 0; i < AGG_ROWS; i++) {
+        snprintf(agg_name, sizeof(agg_name), "fn_%05d_%s", i, agg_pad);
+        snprintf(agg_qn, sizeof(agg_qn), "aggbytes.fn_%05d_%s", i, agg_pad);
+        snprintf(agg_file, sizeof(agg_file), "src/f_%05d_%s.c", i, agg_pad);
+        cbm_node_t n = {.project = "aggbytes",
+                        .label = "Function",
+                        .name = agg_name,
+                        .qualified_name = agg_qn,
+                        .file_path = agg_file,
+                        .start_line = i + 1,
+                        .end_line = i + 1};
+        ASSERT_GT(cbm_store_upsert_node(sa, &n), 0);
+    }
+    ASSERT_EQ(cbm_store_commit(sa), CBM_STORE_OK);
+
+    const char *agg_q =
+        "MATCH (f:Function) RETURN f.name, f.qualified_name, f.file_path, "
+        "f.name AS n2, f.qualified_name AS q2, f.file_path AS fp2, "
+        "f.name AS n3, f.qualified_name AS q3, count(f) AS c ORDER BY c DESC LIMIT 5";
+    cbm_cypher_result_t r5 = {0};
+    rc = cbm_cypher_execute(sa, agg_q, "aggbytes", 0, &r5);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r5.row_count, 5);
+    cbm_cypher_result_free(&r5);
+
+    /* Without LIMIT, the same >16 MiB aggregate output is rejected. */
+    const char *agg_unbounded_q =
+        "MATCH (f:Function) RETURN f.name, f.qualified_name, f.file_path, "
+        "f.name AS n2, f.qualified_name AS q2, f.file_path AS fp2, "
+        "f.name AS n3, f.qualified_name AS q3, count(f) AS c";
+    cbm_cypher_result_t r6 = {0};
+    rc = cbm_cypher_execute(sa, agg_unbounded_q, "aggbytes", 0, &r6);
+    ASSERT_NEQ(rc, 0);
+    ASSERT_NOT_NULL(r6.error);
+    ASSERT_NOT_NULL(strstr(r6.error, "byte limit"));
+    cbm_cypher_result_free(&r6);
+
+    cbm_store_close(sa);
+    PASS();
+}
+
+/* #127: max_rows sizes the initial binding array; values above the 100k ceiling
+ * clamp to it instead of overflowing or over-allocating, while values inside
+ * the ceiling still cap output rows. */
+TEST(cypher_exec_max_rows_above_ceiling_is_clamped) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+
+    int rc = cbm_cypher_execute(s, "MATCH (f:Function)", "test", INT_MAX, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 4);
+    cbm_cypher_result_free(&r);
+
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s, "MATCH (f:Function)", "test", 2, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 2);
+    cbm_cypher_result_free(&r);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 SUITE(cypher) {
     RUN_TEST(cypher_classify_native_relationship);
     RUN_TEST(cypher_classify_rich_query_in_database);
@@ -5623,6 +5820,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_issue305_count_star_alias);
     RUN_TEST(cypher_exec_where_eq);
     RUN_TEST(cypher_exec_where_regex);
+    RUN_TEST(cypher_exec_where_regex_oversized_pattern_matches_nothing);
     RUN_TEST(cypher_exec_where_contains);
     RUN_TEST(cypher_exec_where_starts_with);
     RUN_TEST(cypher_exec_return_properties);
@@ -5785,4 +5983,6 @@ SUITE(cypher) {
     RUN_TEST(cypher_chain_with_unbound_alias_keeps_seed);
     RUN_TEST(cypher_many_union_branches);
     RUN_TEST(cypher_fifty_union_branches);
+    RUN_TEST(cypher_exec_result_byte_ceiling_enforced);
+    RUN_TEST(cypher_exec_max_rows_above_ceiling_is_clamped);
 }

@@ -427,7 +427,8 @@ fn zovaSqlRegexpImpl(call: ?*const c.zova_sql_function_call, out: *c.zova_sql_re
     if (pattern == null or text == null) return sqlResultInt(out, 0);
 
     var re: c.cbm_regex_t = undefined;
-    if (c.cbm_regcomp(&re, pattern, flags) != 0) return sqlResultError(out, "invalid regex");
+    const rc = c.cbm_regcomp(&re, pattern, flags);
+    if (rc != 0) return sqlResultError(out, if (rc == c.CBM_REG_ETOOBIG) c.CBM_REG_ETOOBIG_REASON else "invalid regex");
     const matched = c.cbm_regexec(&re, text, 0, null, 0) == 0;
     c.cbm_regfree(&re);
     sqlResultInt(out, @intFromBool(matched));
