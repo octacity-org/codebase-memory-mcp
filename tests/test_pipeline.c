@@ -12644,6 +12644,264 @@ TEST(pipeline_cpp_overloads_are_listed_as_variants_c1) {
     PASS();
 }
 
+/* Issue #157: verify per-language doc-comment reference extraction across all
+ * supported languages (C#, Go, Java, Kotlin, Rust, Perl, TS/JS, PHP, C). */
+TEST(doc_links_extract_all_languages) {
+    char out[1024];
+
+    /* C#: XML cref + generic/param stripping + backtick */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_CSHARP,
+                  "<see cref=\"T:MyNs.Foo.Bar(int)\"/> <seealso cref=\"Helper\"/> `Cache`", out,
+                  sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "MyNs.Foo.Bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+    ASSERT_NOT_NULL(strstr(out, "Cache\n"));
+
+    /* Go: bracket doc links + pointer receiver + backtick; skip Markdown URL */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_GO,
+                  "Uses [Worker], [*Pool.Submit], `Config`, and [docs](https://example.com).", out,
+                  sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Worker\n"));
+    ASSERT_NOT_NULL(strstr(out, "Pool.Submit\n"));
+    ASSERT_NOT_NULL(strstr(out, "Config\n"));
+    ASSERT_TRUE(strstr(out, "example") == NULL);
+
+    /* Java: {@link}, local #member, @see, @throws, <code> */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_JAVA,
+                  "Calls {@link Foo#bar(int, String) label} and {@link #localHelper}.\n"
+                  "@see Baz\n@throws BadInputException\n<code>MyUtil</code>",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Foo.bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "#localHelper\n"));
+    ASSERT_NOT_NULL(strstr(out, "Baz\n"));
+    ASSERT_NOT_NULL(strstr(out, "BadInputException\n"));
+    ASSERT_NOT_NULL(strstr(out, "MyUtil\n"));
+
+    /* Kotlin: KDoc [Target], [label][Target], @see; skip URL */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_KOTLIN,
+                  "See [Foo.bar], [click][Other.run], [site](https://example.com).\n@see Helper",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Foo.bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "Other.run\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+    ASSERT_TRUE(strstr(out, "example") == NULL);
+
+    /* Rust: intra-doc links, disambiguator, ref def, skip fenced code block */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_RUST,
+                  "See [Foo::bar], [`crate::engine::Run`], [cfg][struct@Config], "
+                  "[h](helper_fn).\n[r]: Target\n```rust\nlet x = `FencedSym`;\n```",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Foo.bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "engine.Run\n"));
+    ASSERT_NOT_NULL(strstr(out, "Config\n"));
+    ASSERT_NOT_NULL(strstr(out, "helper_fn\n"));
+    ASSERT_NOT_NULL(strstr(out, "Target\n"));
+    ASSERT_TRUE(strstr(out, "FencedSym") == NULL);
+
+    /* Perl: POD L<...>, L<text|target>, L</local>, C<...>; skip manpages/URLs */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_PERL,
+                  "See L<My::Mod/do_work>, L<other|Other::Sub>, L</local_sub>, "
+                  "C<helper_sub()>, L<perlfunc(1)>, L<https://example.com>.",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "My.Mod.do_work\n"));
+    ASSERT_NOT_NULL(strstr(out, "Other.Sub\n"));
+    ASSERT_NOT_NULL(strstr(out, "#local_sub\n"));
+    ASSERT_NOT_NULL(strstr(out, "helper_sub\n"));
+    ASSERT_TRUE(strstr(out, "perlfunc") == NULL);
+
+    /* TypeScript / JavaScript: JSDoc/TSDoc {@link}, {@linkcode}, @see, backtick */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_TYPESCRIPT,
+                  "Uses {@link Service#start | start}, {@linkcode Helper}, `runTask()`.\n"
+                  "@see Config",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Service.start\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+    ASSERT_NOT_NULL(strstr(out, "runTask\n"));
+    ASSERT_NOT_NULL(strstr(out, "Config\n"));
+
+    /* PHP: @see, @throws, {@link}, namespace + :: normalization */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_PHP,
+                  "@see \\App\\Service::handle()\n@throws \\App\\DomainException\n{@link Helper}",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "App.Service.handle\n"));
+    ASSERT_NOT_NULL(strstr(out, "App.DomainException\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+
+    /* C: Doxygen @see/\ref/#sym, kernel-doc func(), backtick; skip #include/if() */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_C,
+                  "@see init_pool\n\\ref free_pool\nUses #pool_reset, worker_step(), "
+                  "`pool_state`, #include, if().",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "init_pool\n"));
+    ASSERT_NOT_NULL(strstr(out, "free_pool\n"));
+    ASSERT_NOT_NULL(strstr(out, "pool_reset\n"));
+    ASSERT_NOT_NULL(strstr(out, "worker_step\n"));
+    ASSERT_NOT_NULL(strstr(out, "pool_state\n"));
+    ASSERT_TRUE(strstr(out, "include") == NULL);
+
+    PASS();
+}
+
+/* Issue #157: unambiguous refs emit MENTIONS edges; ambiguous/missing refs emit
+ * no edge; self-mentions are ignored; Project node receives doc_links stats. */
+TEST(doc_links_resolution_unambiguous_and_ambiguous) {
+    const char *proj = "doc-links-unit";
+    cbm_gbuf_t *gb = cbm_gbuf_new(proj, "/tmp/doc-links-unit");
+    ASSERT_NOT_NULL(gb);
+
+    cbm_gbuf_upsert_node(gb, "Project", proj, proj, NULL, 0, 0,
+                         "{\"coverage_version\":1,\"index_format\":1}");
+
+    int64_t id_unique = cbm_gbuf_upsert_node(gb, "Function", "UniqueHelper",
+                                             "doc-links-unit.pkg.UniqueHelper", "pkg/a.go", 1, 3,
+                                             "{}");
+    int64_t id_dup_a = cbm_gbuf_upsert_node(gb, "Method", "dup", "doc-links-unit.pkg.Alpha.dup",
+                                            "pkg/a.go", 5, 8, "{}");
+    int64_t id_dup_b = cbm_gbuf_upsert_node(gb, "Method", "dup", "doc-links-unit.pkg.Beta.dup",
+                                            "pkg/b.go", 5, 8, "{}");
+    ASSERT_GT(id_unique, 0);
+    ASSERT_GT(id_dup_a, 0);
+    ASSERT_GT(id_dup_b, 0);
+
+    /* Documented Go function referencing:
+     * - Caller (self -> ignored)
+     * - UniqueHelper (unique -> linked)
+     * - dup (ambiguous -> unresolved, no edge)
+     * - Alpha.dup (qualified -> unique -> linked)
+     * - NoSuchSymbol (missing -> unresolved, no edge) */
+    int64_t id_caller = cbm_gbuf_upsert_node(
+        gb, "Function", "Caller", "doc-links-unit.pkg.Caller", "pkg/a.go", 10, 15,
+        "{\"docstring\":\"`Caller` delegates to [UniqueHelper], [dup], [Alpha.dup], "
+        "and [NoSuchSymbol].\"}");
+    ASSERT_GT(id_caller, 0);
+
+    /* Java local-scope #dup inside pkg/a.java resolves uniquely in same file. */
+    int64_t id_jlocal = cbm_gbuf_upsert_node(gb, "Method", "dup", "doc-links-unit.J.dup",
+                                             "pkg/J.java", 10, 12, "{}");
+    int64_t id_jcaller = cbm_gbuf_upsert_node(
+        gb, "Method", "run", "doc-links-unit.J.run", "pkg/J.java", 1, 8,
+        "{\"docstring\":\"See {@link #dup}.\"}");
+    ASSERT_GT(id_jlocal, 0);
+    ASSERT_GT(id_jcaller, 0);
+
+    cbm_pipeline_ctx_t ctx = {0};
+    ctx.project_name = proj;
+    ctx.gbuf = gb;
+    int linked = cbm_pipeline_pass_doc_links(&ctx);
+    ASSERT_EQ(linked, 3);
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int ec = 0;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_type(gb, "MENTIONS", &edges, &ec), 0);
+    ASSERT_EQ(ec, 3);
+
+    bool saw_unique = false;
+    bool saw_alpha_dup = false;
+    bool saw_jlocal = false;
+    bool saw_beta_dup = false;
+    bool saw_self = false;
+    for (int i = 0; i < ec; i++) {
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_unique) {
+            saw_unique = true;
+        }
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_dup_a) {
+            saw_alpha_dup = true;
+        }
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_dup_b) {
+            saw_beta_dup = true;
+        }
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_caller) {
+            saw_self = true;
+        }
+        if (edges[i]->source_id == id_jcaller && edges[i]->target_id == id_jlocal) {
+            saw_jlocal = true;
+        }
+    }
+    ASSERT_TRUE(saw_unique);
+    ASSERT_TRUE(saw_alpha_dup);
+    ASSERT_TRUE(saw_jlocal);
+    ASSERT_FALSE(saw_beta_dup);
+    ASSERT_FALSE(saw_self);
+
+    /* Project node carries doc_links stats while preserving existing stamps. */
+    const cbm_gbuf_node_t *pnode = cbm_gbuf_find_by_qn(gb, proj);
+    ASSERT_NOT_NULL(pnode);
+    ASSERT_NOT_NULL(pnode->properties_json);
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"coverage_version\":1"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"index_format\":1"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"doc_links\":"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"found\":5"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"linked\":3"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"unresolved\":2"));
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* Issue #157: full pipeline run emits MENTIONS edges from real doc comments. */
+TEST(doc_links_end_to_end_pipeline) {
+    const char *files[] = {"app.go", "util.c"};
+    const char *contents[] = {
+        "package app\n\n"
+        "// Worker does the real job.\n"
+        "func Worker() int { return 1 }\n\n"
+        "// Entry calls [Worker] and mentions [MissingTarget].\n"
+        "func Entry() int { return 0 }\n",
+        "int helper_init(void) { return 0; }\n\n"
+        "/* Calls helper_init() at startup. */\n"
+        "int main_run(void) { return 0; }\n",
+    };
+    if (setup_lang_repo(files, contents, 2) != 0) {
+        FAIL("tmpdir");
+    }
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, NULL, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = th_open_repo_store(g_lang_tmpdir);
+    ASSERT_NOT_NULL(s);
+    char proj[256];
+    snprintf(proj, sizeof(proj), "%s", cbm_pipeline_project_name(p));
+
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, proj, "MENTIONS", &edges, &ec), CBM_STORE_OK);
+    ASSERT_EQ(ec, 2);
+    cbm_store_free_edges(edges, ec);
+
+    cbm_node_t pnode = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, proj, proj, &pnode), CBM_STORE_OK);
+    ASSERT_NOT_NULL(pnode.properties_json);
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"doc_links\":"));
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"found\":3"));
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"linked\":2"));
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"unresolved\":1"));
+    cbm_node_free_fields(&pnode);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
@@ -13002,4 +13260,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_c_enum_inside_struct_reference_resolves_c1);
     RUN_TEST(pipeline_c_variants_with_one_and_four_workers_c1);
     RUN_TEST(pipeline_cpp_overloads_are_listed_as_variants_c1);
+    RUN_TEST(doc_links_extract_all_languages);
+    RUN_TEST(doc_links_resolution_unambiguous_and_ambiguous);
+    RUN_TEST(doc_links_end_to_end_pipeline);
 }

@@ -578,6 +578,27 @@ fn addWatchStatusJson(srv: *Server, doc: ?*MutDoc, root: ?*MutVal, project: CStr
     }
 }
 
+fn addDocLinksSummary(doc: ?*MutDoc, root: ?*MutVal, repo: ?*c.cbm_zova_repository_t, workspace_id: CStr, project: CStr) void {
+    var pnode = std.mem.zeroes(c.cbm_node_t);
+    if (c.cbm_zova_repository_find_node_by_qn(repo, workspace_id, project, &pnode) != c.CBM_STORE_OK) return;
+    defer c.cbm_node_free_fields(&pnode);
+    if (pnode.properties_json == null or pnode.properties_json[0] == 0) return;
+    const pdoc = c.yyjson_read(pnode.properties_json, c.strlen(pnode.properties_json), 0);
+    if (pdoc == null) return;
+    defer c.yyjson_doc_free(pdoc);
+    const proot = c.yyjson_doc_get_root(pdoc);
+    const dl = c.yyjson_obj_get(proot, "doc_links");
+    if (dl == null or !c.yyjson_is_obj(dl)) return;
+    const out_dl = c.yyjson_mut_obj(doc);
+    const found = c.yyjson_obj_get(dl, "found");
+    const linked = c.yyjson_obj_get(dl, "linked");
+    const unresolved = c.yyjson_obj_get(dl, "unresolved");
+    _ = c.yyjson_mut_obj_add_int(doc, out_dl, "found", if (found != null and c.yyjson_is_int(found)) c.yyjson_get_sint(found) else 0);
+    _ = c.yyjson_mut_obj_add_int(doc, out_dl, "linked", if (linked != null and c.yyjson_is_int(linked)) c.yyjson_get_sint(linked) else 0);
+    _ = c.yyjson_mut_obj_add_int(doc, out_dl, "unresolved", if (unresolved != null and c.yyjson_is_int(unresolved)) c.yyjson_get_sint(unresolved) else 0);
+    _ = c.yyjson_mut_obj_add_val(doc, root, "doc_links", out_dl);
+}
+
 pub fn handleIndexStatus(srv: *Server, args: CStr) HeapStr {
     const project = mcp.getProjectArg(args);
     var path: [1024]u8 = undefined;
@@ -602,10 +623,11 @@ pub fn handleIndexStatus(srv: *Server, args: CStr) HeapStr {
     _ = c.yyjson_mut_obj_add_int(doc, root, "edges", edges);
     _ = c.yyjson_mut_obj_add_str(doc, root, "status", if (nodes > 0) "ready" else "empty");
     _ = c.yyjson_mut_obj_add_strcpy(doc, root, "root_path", orEmpty(info.root_path));
+    const resolved_project: CStr = if (info.name != null and info.name[0] != 0) info.name else project;
     addCoverageSummary(doc, root, repo, workspace_id);
+    addDocLinksSummary(doc, root, repo, workspace_id, resolved_project);
     c.cbm_zova_repository_close(repo);
     mcp.addGitContextJson(doc, root, info.root_path);
-    const resolved_project: CStr = if (info.name != null and info.name[0] != 0) info.name else project;
     addWatchStatusJson(srv, doc, root, resolved_project);
     return mcp.docResult(doc);
 }

@@ -2782,6 +2782,65 @@ TEST(tool_index_status_reports_watch_state) {
     PASS();
 }
 
+/* Issue #157: index_status exposes the doc_links summary (found/linked/unresolved)
+ * computed during indexing. */
+TEST(tool_index_status_reports_doc_links) {
+#if !CBM_WITH_ZOVA
+    PASS();
+#else
+    char repo[512];
+    char cache[512];
+    snprintf(repo, sizeof(repo), "%s/cbm-mcp-doclinks-repo-XXXXXX", cbm_tmpdir());
+    snprintf(cache, sizeof(cache), "%s/cbm-mcp-doclinks-cache-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(repo));
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    char src_path[640];
+    snprintf(src_path, sizeof(src_path), "%s/main.go", repo);
+    FILE *f = fopen(src_path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs("package main\n\n"
+          "// TargetFn is referenced by doc.\n"
+          "func TargetFn() {}\n\n"
+          "// CallerFn links [TargetFn] and [NoSuchFn].\n"
+          "func CallerFn() {}\n",
+          f);
+    fclose(f);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new();
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"name\":\"doclinks\"}", repo);
+    char *idx = cbm_mcp_handle_tool(srv, "index_repository", args);
+    bool indexed = response_contains_json_fragment(idx, "\"status\":\"indexed\"");
+    free(idx);
+
+    char *status = cbm_mcp_handle_tool(srv, "index_status", "{\"project\":\"doclinks\"}");
+    bool has_doc_links = response_contains_json_fragment(status, "\"doc_links\":{") &&
+                         response_contains_json_fragment(status, "\"found\":2") &&
+                         response_contains_json_fragment(status, "\"linked\":1") &&
+                         response_contains_json_fragment(status, "\"unresolved\":1");
+    free(status);
+
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache_copy);
+    th_rmtree(repo);
+    th_rmtree(cache);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_TRUE(has_doc_links);
+    PASS();
+#endif
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  TOOL HANDLERS WITH DATA
  * ══════════════════════════════════════════════════════════════════ */
@@ -8105,6 +8164,7 @@ SUITE(mcp) {
     RUN_TEST(tool_index_status_no_project);
     RUN_TEST(tool_index_status_includes_git_metadata);
     RUN_TEST(tool_index_status_reports_watch_state);
+    RUN_TEST(tool_index_status_reports_doc_links);
 
     /* Tool handlers with validation */
     RUN_TEST(tool_trace_call_path_not_found);

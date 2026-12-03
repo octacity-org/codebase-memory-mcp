@@ -450,7 +450,8 @@ CBM_ZIG_SRCS = $(CBM_ZIG_SRC) src/cbm_zig_c.h src/cli_zig/cbm_cli_zig.zig src/cl
                src/pipeline/fqn.zig src/pipeline/laravel_routing.zig src/pipeline/lsp_resolve.zig \
                src/pipeline/pass_compile_commands.zig src/pipeline/pass_complexity.zig \
                src/pipeline/pass_configlink.zig src/pipeline/pass_configures.zig \
-               src/pipeline/pass_enrichment.zig src/pipeline/pass_envscan.zig \
+               src/pipeline/pass_doc_links.zig src/pipeline/pass_enrichment.zig \
+               src/pipeline/pass_envscan.zig \
                src/pipeline/pass_gitdiff.zig src/pipeline/pass_githistory.zig \
                src/pipeline/pass_importance.zig src/pipeline/pass_infrascan.zig \
                src/pipeline/pass_k8s.zig src/pipeline/pass_lsp_cross.zig \
