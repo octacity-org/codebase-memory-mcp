@@ -350,9 +350,9 @@ const tools = [_]ToolDef{
             "tables; fewer bytes, same data.\"}," ++
             "\"query\":{\"type\":\"string\",\"description\":\"Cypher " ++
             "query\"},\"project\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"," ++
-            "\"description\":" ++
-            "\"Optional row limit. Default: unlimited up to a 100k row " ++
-            "ceiling. No offset support — use search_graph for paginated browsing.\"}}," ++
+            "\"minimum\":0,\"maximum\":100000,\"description\":" ++
+            "\"Optional row limit. Default: 1000, capped at the 100k row ceiling (and 16 MiB " ++
+            "output byte ceiling). No offset support — use search_graph for paginated browsing.\"}}," ++
             "\"required\":[\"query\",\"project\"]}",
     },
     .{
@@ -488,8 +488,8 @@ const tools = [_]ToolDef{
             "filter on result file paths (e.g. ^src/ or \\\\.(go|ts)$)\"},\"mode\":{\"type\":\"string\"," ++
             "\"enum\":[\"compact\",\"full\",\"files\"],\"default\":\"compact\",\"description\":\"compact: " ++
             "signatures+metadata (default). full: with source. files: just file list.\"}," ++
-            "\"context\":{\"type\":\"integer\",\"description\":\"Lines of context around each match " ++
-            "(like grep -C). Only used in compact mode.\"}," ++
+            "\"context\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,\"maximum\":200," ++
+            "\"description\":\"Lines of context around each match (like grep -C). Only used in compact mode.\"}," ++
             "\"regex\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\"," ++
             "\"description\":\"Max enriched results per call. Default 10. Response includes " ++
             "'total_grep_matches' and 'total_results' so callers can detect truncation. No " ++

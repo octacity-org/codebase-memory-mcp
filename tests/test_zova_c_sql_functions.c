@@ -269,6 +269,39 @@ TEST(zova_c_sql_invalid_regex_returns_sql_error) {
     PASS();
 }
 
+TEST(zova_c_sql_oversized_regex_returns_sql_error) {
+    c_sql_fixture_t fx;
+    ASSERT_EQ(c_sql_fixture_create(&fx), 0);
+    zova_database *db = NULL;
+    ASSERT_EQ(open_registered_zova(fx.zova_path, &db), 0);
+
+    zova_statement *stmt = NULL;
+    ASSERT_EQ(prepare_sql(db, "select regexp(?1, ?2)", &stmt), 0);
+    const char *oversized = "((((a){14}){14}){14}){14}";
+    zova_statement_bind_text_request preq = {
+        .statement = stmt,
+        .index = 1,
+        .data = (const uint8_t *)oversized,
+        .len = strlen(oversized),
+    };
+    zova_statement_bind_text_request treq = {
+        .statement = stmt,
+        .index = 2,
+        .data = (const uint8_t *)"aaaa",
+        .len = 4,
+    };
+    ASSERT_EQ(zova_statement_bind_text(&preq), ZOVA_OK);
+    ASSERT_EQ(zova_statement_bind_text(&treq), ZOVA_OK);
+    zova_step_result step = ZOVA_STEP_DONE;
+    zova_statement_step_request sreq = {.statement = stmt, .out_result = &step};
+    ASSERT_NEQ(zova_statement_step(&sreq), ZOVA_OK);
+    ASSERT_NOT_NULL(strstr(zova_database_last_error_message(db), "too large to compile"));
+    zova_statement_finalize(stmt);
+    zova_database_close(db);
+    c_sql_fixture_cleanup(&fx);
+    PASS();
+}
+
 TEST(zova_c_sql_compatibility_query_uses_app_tables) {
     c_sql_fixture_t fx;
     ASSERT_EQ(c_sql_fixture_create(&fx), 0);
@@ -296,6 +329,7 @@ SUITE(zova_c_sql_functions) {
 #else
     RUN_TEST(zova_c_sql_functions_match_cbm_semantics);
     RUN_TEST(zova_c_sql_invalid_regex_returns_sql_error);
+    RUN_TEST(zova_c_sql_oversized_regex_returns_sql_error);
     RUN_TEST(zova_c_sql_compatibility_query_uses_app_tables);
 #endif
 }

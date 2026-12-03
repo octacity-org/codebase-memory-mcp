@@ -2637,6 +2637,104 @@ TEST(tool_query_graph_count_ignores_max_rows) {
     PASS();
 }
 
+/* #127: query_graph clamps extreme max_rows to the engine ceiling without
+ * overflowing and documents the 0..100000 range in its schema. */
+TEST(tool_query_graph_max_rows_extreme_value_is_clamped) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "query_graph",
+        "{\"project\":\"test-project\",\"query\":\"MATCH (f:Function) RETURN f.name\","
+        "\"max_rows\":2147483647}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_doc_get_root(doc), "total")), 4);
+    yyjson_doc_free(doc);
+    free(inner);
+    free(resp);
+
+    const char *schema_str = cbm_mcp_tool_input_schema("query_graph");
+    ASSERT_NOT_NULL(schema_str);
+    yyjson_doc *schema_doc = yyjson_read(schema_str, strlen(schema_str), 0);
+    ASSERT_NOT_NULL(schema_doc);
+    yyjson_val *mr = yyjson_obj_get(
+        yyjson_obj_get(yyjson_doc_get_root(schema_doc), "properties"), "max_rows");
+    ASSERT_NOT_NULL(mr);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(mr, "minimum")), 0);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(mr, "maximum")), 100000);
+    yyjson_doc_free(schema_doc);
+
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+/* #127: query_graph enforces a hard byte ceiling independent of caller LIMIT. */
+TEST(tool_query_graph_byte_ceiling_is_enforced) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new();
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "qg-bytes";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/qg-bytes");
+
+    enum { PAYLOAD_LEN = 30000, BIG_ROWS = 600 }; /* 600 * ~30 KB = ~18 MB > 16 MiB */
+    char *props = malloc(PAYLOAD_LEN + 32);
+    ASSERT_NOT_NULL(props);
+    memcpy(props, "{\"blob\":\"", 9);
+    memset(props + 9, 'y', PAYLOAD_LEN);
+    memcpy(props + 9 + PAYLOAD_LEN, "\"}", 3);
+
+    ASSERT_EQ(cbm_store_begin(st), CBM_STORE_OK);
+    for (int i = 0; i < BIG_ROWS; i++) {
+        char name_buf[32];
+        char qn_buf[64];
+        snprintf(name_buf, sizeof(name_buf), "fn_%04d", i);
+        snprintf(qn_buf, sizeof(qn_buf), "qg-bytes.m.fn_%04d", i);
+        cbm_node_t n = {.project = proj,
+                        .label = "Function",
+                        .name = name_buf,
+                        .qualified_name = qn_buf,
+                        .file_path = "src/f.c",
+                        .start_line = i + 1,
+                        .end_line = i + 1,
+                        .properties_json = props};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+    ASSERT_EQ(cbm_store_commit(st), CBM_STORE_OK);
+    free(props);
+
+    th_remove_zova_user_database();
+    ASSERT_EQ(th_publish_store_project(st, proj), 0);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "query_graph",
+        "{\"project\":\"qg-bytes\","
+        "\"query\":\"MATCH (f:Function) RETURN properties(f) LIMIT 10000\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(resp, "byte limit"));
+    free(resp);
+
+    resp = cbm_mcp_handle_tool(
+        srv, "query_graph",
+        "{\"project\":\"qg-bytes\","
+        "\"query\":\"MATCH (f:Function) RETURN properties(f) LIMIT 5\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    ASSERT_NOT_NULL(strstr(resp, "\"total\":5"));
+    free(resp);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_index_status_no_project) {
     cbm_mcp_server_t *srv = setup_mcp_with_data();
 
@@ -4643,6 +4741,92 @@ TEST(search_code_invalid_path_filter_is_an_error) {
     PASS();
 }
 
+/* #127: over-budget regexes are refused before the platform compiler expands
+ * them, naming the argument and reason, and normal calls keep working. */
+TEST(search_code_oversized_regex_is_tool_error) {
+    char tmp[512], src_path[768], vendor_path[768];
+    cbm_mcp_server_t *srv = setup_prefilter_server(tmp, sizeof(tmp), src_path, sizeof(src_path),
+                                                   vendor_path, sizeof(vendor_path));
+    ASSERT_NOT_NULL(srv);
+
+    char *resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":97,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"search_code\","
+             "\"arguments\":{\"pattern\":\"HandleRequest\",\"project\":\"prefilter-search\","
+             "\"path_filter\":\"((((a){14}){14}){14}){14}\"}}}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(resp, "path_filter"));
+    ASSERT_NOT_NULL(strstr(resp, "too large to compile"));
+    free(resp);
+
+    resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":98,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"search_code\","
+             "\"arguments\":{\"pattern\":\"((((a){14}){14}){14}){14}\",\"regex\":true,"
+             "\"project\":\"prefilter-search\"}}}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(resp, "too large to compile"));
+    ASSERT_NOT_NULL(strstr(resp, "regex=true"));
+    free(resp);
+
+    /* Ordinary filtered call still succeeds. */
+    resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"search_code\","
+             "\"arguments\":{\"pattern\":\"HandleRequest\",\"project\":\"prefilter-search\","
+             "\"path_filter\":\"^src/\"}}}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "src/handler.go"));
+    free(inner);
+    free(resp);
+
+    cbm_mcp_server_free(srv);
+    cleanup_prefilter_dir(tmp, src_path, vendor_path);
+    PASS();
+}
+
+/* #127: search_graph refuses over-budget name_pattern and qn_pattern with a
+ * tool error naming the reason, and subsequent calls answer normally. */
+TEST(search_graph_oversized_name_pattern_is_tool_error) {
+    char tmp[512], src_path[768], vendor_path[768];
+    cbm_mcp_server_t *srv = setup_prefilter_server(tmp, sizeof(tmp), src_path, sizeof(src_path),
+                                                   vendor_path, sizeof(vendor_path));
+    ASSERT_NOT_NULL(srv);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"prefilter-search\",\"name_pattern\":\"((((a){14}){14}){14}){14}\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(resp, "too large to compile"));
+    free(resp);
+
+    resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"prefilter-search\",\"qn_pattern\":\"((((a){14}){14}){14}){14}\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(resp, "too large to compile"));
+    free(resp);
+
+    resp = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"prefilter-search\",\"name_pattern\":\"^HandleRequest$\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    ASSERT_NOT_NULL(strstr(resp, "HandleRequest"));
+    free(resp);
+
+    cbm_mcp_server_free(srv);
+    cleanup_prefilter_dir(tmp, src_path, vendor_path);
+    PASS();
+}
+
 /* PR #756 (distilled): path_filter matching ZERO indexed files. With the
  * prefilter the scoped filelist has 0 records, and handle_search_code now
  * skips the grep subprocess entirely (xargs on an empty filelist is
@@ -4719,6 +4903,171 @@ TEST(search_code_invalid_regex_errors_issue283) {
 
     cleanup_snippet_dir(tmp);
     cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* #127: search_code `context` is clamped on both sides to 0..200. The fixture
+ * file is much longer than the bound so the window is directly observable. */
+enum { CTX_FIXTURE_LINES = 1000, CTX_FIXTURE_NEEDLE_LINE = 500, CTX_BOUND = 200 };
+
+static bool write_context_fixture(const char *tmp, char *path, size_t path_sz) {
+    snprintf(path, path_sz, "%s/project/long.md", tmp);
+    FILE *fp = cbm_fopen(path, "wb");
+    if (!fp) {
+        return false;
+    }
+    for (int line = 1; line <= CTX_FIXTURE_LINES; line++) {
+        if (line == CTX_FIXTURE_NEEDLE_LINE) {
+            fprintf(fp, "needle-context-window\n");
+        } else {
+            fprintf(fp, "line %04d\n", line);
+        }
+    }
+    return fclose(fp) == 0;
+}
+
+static bool upsert_context_fixture_node(cbm_mcp_server_t *srv) {
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    if (!st) {
+        return false;
+    }
+    cbm_node_t node = {.project = "test-project",
+                       .label = "Section",
+                       .name = "long",
+                       .qualified_name = "test-project.long",
+                       .file_path = "long.md",
+                       .start_line = 1,
+                       .end_line = CTX_FIXTURE_LINES};
+    if (cbm_store_upsert_node(st, &node) <= 0) {
+        return false;
+    }
+    return th_publish_store_project(st, "test-project") == 0;
+}
+
+static char *search_code_with_context(cbm_mcp_server_t *srv, const char *context_value) {
+    char req[256];
+    snprintf(req, sizeof(req),
+             "{\"project\":\"test-project\",\"pattern\":\"needle-context-window\","
+             "\"context\":%s,\"limit\":5}",
+             context_value);
+    char *resp = cbm_mcp_handle_tool(srv, "search_code", req);
+    if (!resp) {
+        return NULL;
+    }
+    char *inner = extract_text_content(resp);
+    free(resp);
+    return inner;
+}
+
+static int count_newlines(const char *s) {
+    int n = 0;
+    for (; *s; s++) {
+        n += *s == '\n';
+    }
+    return n;
+}
+
+TEST(search_code_context_window_is_bounded) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    char fixture[512];
+    ASSERT_TRUE(write_context_fixture(tmp, fixture, sizeof(fixture)));
+    ASSERT_TRUE(upsert_context_fixture_node(srv));
+
+    /* Far above the bound: the window is match +- 200, not the whole file. */
+    char *inner = search_code_with_context(srv, "100000");
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *results = yyjson_obj_get(yyjson_doc_get_root(doc), "results");
+    ASSERT_NOT_NULL(results);
+    ASSERT_GT(yyjson_arr_size(results), 0);
+    yyjson_val *item = yyjson_arr_get(results, 0);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(item, "context_start")),
+              CTX_FIXTURE_NEEDLE_LINE - CTX_BOUND);
+    const char *text = yyjson_get_str(yyjson_obj_get(item, "context"));
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(count_newlines(text), 2 * CTX_BOUND + 1);
+    ASSERT_EQ(strncmp(text, "line 0300\n", 10), 0);
+    ASSERT_NOT_NULL(strstr(text, "\nneedle-context-window\n"));
+    ASSERT_NOT_NULL(strstr(text, "\nline 0700\n"));
+    ASSERT_NULL(strstr(text, "line 0701"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    /* Inside the bound the window is unchanged. */
+    inner = search_code_with_context(srv, "3");
+    ASSERT_NOT_NULL(inner);
+    doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    item = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "results"), 0);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(item, "context_start")), CTX_FIXTURE_NEEDLE_LINE - 3);
+    text = yyjson_get_str(yyjson_obj_get(item, "context"));
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(count_newlines(text), 7);
+    ASSERT_EQ(strncmp(text, "line 0497\n", 10), 0);
+    yyjson_doc_free(doc);
+    free(inner);
+
+    /* Tool schema documents the 0..200 clamp. */
+    const char *schema_str = cbm_mcp_tool_input_schema("search_code");
+    ASSERT_NOT_NULL(schema_str);
+    yyjson_doc *schema_doc = yyjson_read(schema_str, strlen(schema_str), 0);
+    ASSERT_NOT_NULL(schema_doc);
+    yyjson_val *ctx_schema = yyjson_obj_get(
+        yyjson_obj_get(yyjson_doc_get_root(schema_doc), "properties"), "context");
+    ASSERT_NOT_NULL(ctx_schema);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(ctx_schema, "default")), 0);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(ctx_schema, "minimum")), 0);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(ctx_schema, "maximum")), CTX_BOUND);
+    yyjson_doc_free(schema_doc);
+
+    unlink(fixture);
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(search_code_context_extreme_values_answer_normally) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    char fixture[512];
+    ASSERT_TRUE(write_context_fixture(tmp, fixture, sizeof(fixture)));
+    ASSERT_TRUE(upsert_context_fixture_node(srv));
+
+    /* INT_MAX behaves exactly like the bound without overflowing. */
+    char *inner = search_code_with_context(srv, "2147483647");
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *item = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "results"), 0);
+    ASSERT_NOT_NULL(item);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(item, "context_start")),
+              CTX_FIXTURE_NEEDLE_LINE - CTX_BOUND);
+    const char *text = yyjson_get_str(yyjson_obj_get(item, "context"));
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(count_newlines(text), 2 * CTX_BOUND + 1);
+    yyjson_doc_free(doc);
+    free(inner);
+
+    /* A negative value means no context, exactly like 0: a normal answer. */
+    inner = search_code_with_context(srv, "-5");
+    ASSERT_NOT_NULL(inner);
+    doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *results = yyjson_obj_get(yyjson_doc_get_root(doc), "results");
+    ASSERT_NOT_NULL(results);
+    ASSERT_GT(yyjson_arr_size(results), 0);
+    item = yyjson_arr_get(results, 0);
+    ASSERT_NULL(yyjson_obj_get(item, "context"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    unlink(fixture);
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
     PASS();
 }
 
@@ -8102,6 +8451,8 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_query_honors_label_and_ranks_exact_name);
     RUN_TEST(tool_query_graph_basic);
     RUN_TEST(tool_query_graph_count_ignores_max_rows);
+    RUN_TEST(tool_query_graph_max_rows_extreme_value_is_clamped);
+    RUN_TEST(tool_query_graph_byte_ceiling_is_enforced);
     RUN_TEST(tool_index_status_no_project);
     RUN_TEST(tool_index_status_includes_git_metadata);
     RUN_TEST(tool_index_status_reports_watch_state);
@@ -8146,7 +8497,11 @@ SUITE(mcp) {
     RUN_TEST(search_code_path_filter_prefilter_keeps_matches);
     RUN_TEST(search_code_path_filter_matches_nothing);
     RUN_TEST(search_code_invalid_path_filter_is_an_error);
+    RUN_TEST(search_code_oversized_regex_is_tool_error);
+    RUN_TEST(search_graph_oversized_name_pattern_is_tool_error);
     RUN_TEST(search_code_invalid_regex_errors_issue283);
+    RUN_TEST(search_code_context_window_is_bounded);
+    RUN_TEST(search_code_context_extreme_values_answer_normally);
     RUN_TEST(search_code_literal_pipe_warns_issue282);
     RUN_TEST(search_code_ampersand_accepted_issue272);
     RUN_TEST(search_scan_matches_literal_multi_regex_and_empty);

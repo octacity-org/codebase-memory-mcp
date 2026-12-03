@@ -32,6 +32,9 @@ const MCP_SEARCH_OUTPUT_MAX = 64 * 1024 * 1024;
 /// cap in our code.
 const GREP_MAX_MATCHES = 500;
 const MAX_MATCH_LINES = 64;
+/// search_code `context`: lines of surrounding source per hit. Clamped at the
+/// handler and again where the window is computed so arithmetic never overflows.
+const MCP_SEARCH_CONTEXT_MAX_LINES: c_int = 200;
 
 /// Replace non-ASCII bytes with '?' to guarantee valid UTF-8 JSON output.
 fn sanitizeAscii(s: [*c]u8) void {
@@ -168,8 +171,17 @@ fn attachResultSource(doc: ?*MutDoc, item: ?*MutVal, r: *const SearchResult, mod
             c.free(source);
         }
     } else if (context_lines > 0 and r.match_count > 0) {
-        const ctx_start = @max(r.match_lines[0] - context_lines, 1);
-        const ctx_end = r.match_lines[r.match_count - 1] + context_lines;
+        // Bounded here as well as at the handler: the window stays
+        // match +- MCP_SEARCH_CONTEXT_MAX_LINES for any caller, and the
+        // arithmetic never overflows for any value.
+        const ctx_lines = @min(context_lines, MCP_SEARCH_CONTEXT_MAX_LINES);
+        const first_match = r.match_lines[0];
+        const last_match = r.match_lines[r.match_count - 1];
+        const ctx_start: c_int = if (first_match > ctx_lines) first_match - ctx_lines else 1;
+        const ctx_end: c_int = if (last_match > std.math.maxInt(c_int) - ctx_lines)
+            std.math.maxInt(c_int)
+        else
+            last_match + ctx_lines;
         const ctx = code_tools.readFileLines(&abs_path, ctx_start, ctx_end);
         if (ctx != null) {
             sanitizeAscii(ctx);
@@ -829,7 +841,7 @@ pub fn handleSearchCode(srv: *Server, args: CStr) HeapStr {
     const file_pattern = mcp.strArg(args, "file_pattern");
     defer c.free(file_pattern);
     const limit = mcp.intArg(args, "limit", MCP_DEFAULT_LIMIT);
-    const context_lines = mcp.intArg(args, "context", 0);
+    const context_lines = std.math.clamp(mcp.intArg(args, "context", 0), 0, MCP_SEARCH_CONTEXT_MAX_LINES);
     var use_regex = mcp.boolArg(args, "regex");
     const search_t0 = c.cbm_now_ms();
     // In literal (non-regex) mode a '|' is matched as a byte, not alternation
@@ -844,13 +856,17 @@ pub fn handleSearchCode(srv: *Server, args: CStr) HeapStr {
     const path_filter = mcp.strArg(args, "path_filter");
     defer c.free(path_filter);
     const has_path_filter = path_filter != null and path_filter[0] != 0;
-    // An invalid path_filter must not be dropped: the search would then run
-    // unfiltered and return results the caller asked to exclude.
-    if (has_path_filter and
-        c.cbm_regcomp(&path_regex_storage, path_filter, c.CBM_REG_EXTENDED | c.CBM_REG_NOSUB) != c.CBM_REG_OK)
-    {
-        var message: [512]u8 = undefined;
-        return textResult(mcp.fmtZ(&message, "invalid path_filter regex '{s}': check for unbalanced (), [], or {{}}", .{sp(path_filter)}), true);
+    // An invalid or over-budget path_filter must not be dropped: the search
+    // would then run unfiltered and return results the caller asked to exclude.
+    if (has_path_filter) {
+        const path_rc = c.cbm_regcomp(&path_regex_storage, path_filter, c.CBM_REG_EXTENDED | c.CBM_REG_NOSUB);
+        if (path_rc != c.CBM_REG_OK) {
+            if (path_rc == c.CBM_REG_ETOOBIG) {
+                return textResult("path_filter: " ++ c.CBM_REG_ETOOBIG_REASON, true);
+            }
+            var message: [512]u8 = undefined;
+            return textResult(mcp.fmtZ(&message, "invalid path_filter regex '{s}': check for unbalanced (), [], or {{}}", .{sp(path_filter)}), true);
+        }
     }
     defer if (has_path_filter) c.cbm_regfree(&path_regex_storage);
     const path_regex: ?*const c.cbm_regex_t = if (has_path_filter) &path_regex_storage else null;
@@ -871,8 +887,12 @@ pub fn handleSearchCode(srv: *Server, args: CStr) HeapStr {
     // indistinguishable from a legitimate no-match. Validate up front.
     if (use_regex) {
         var probe = std.mem.zeroes(c.cbm_regex_t);
-        if (c.cbm_regcomp(&probe, pattern, c.CBM_REG_EXTENDED | c.CBM_REG_ENHANCED | c.CBM_REG_NOSUB) != c.CBM_REG_OK) {
-            return textResult("invalid regex pattern (regex=true): check for unbalanced (), [], or {}", true);
+        const probe_rc = c.cbm_regcomp(&probe, pattern, c.CBM_REG_EXTENDED | c.CBM_REG_ENHANCED | c.CBM_REG_NOSUB);
+        if (probe_rc != c.CBM_REG_OK) {
+            return textResult(if (probe_rc == c.CBM_REG_ETOOBIG)
+                c.CBM_REG_ETOOBIG_REASON ++ " (regex=true)"
+            else
+                "invalid regex pattern (regex=true): check for unbalanced (), [], or {}", true);
         }
         c.cbm_regfree(&probe);
     }

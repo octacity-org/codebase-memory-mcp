@@ -502,9 +502,10 @@ fn regexpWithFlags(ctx: ?*c.sqlite3_context, argv: SqlValues, flags: c_int) void
             c.sqlite3_result_error_nomem(ctx);
             return;
         }
-        if (c.cbm_regcomp(re, pattern, flags) != 0) {
+        const rc = c.cbm_regcomp(re, pattern, flags);
+        if (rc != 0) {
             c.free(re);
-            c.sqlite3_result_error(ctx, "invalid regex", -1);
+            c.sqlite3_result_error(ctx, if (rc == c.CBM_REG_ETOOBIG) c.CBM_REG_ETOOBIG_REASON else "invalid regex", -1);
             return;
         }
         c.sqlite3_set_auxdata(ctx, 0, re, regexFreeCb);

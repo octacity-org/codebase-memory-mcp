@@ -697,6 +697,22 @@ const SearchStrings = struct {
     }
 };
 
+/// Validate a search_graph regex filter before issuing the query so an
+/// over-budget or malformed pattern fails with its real reason.
+fn validateSearchRegex(field: []const u8, pattern: CStr, err_buf: []u8) ?Str {
+    if (pattern == null or pattern[0] == 0) return null;
+    var re = std.mem.zeroes(c.cbm_regex_t);
+    const rc = c.cbm_regcomp(&re, pattern, c.CBM_REG_EXTENDED | c.CBM_REG_NOSUB | c.CBM_REG_ICASE);
+    if (rc == c.CBM_REG_OK) {
+        c.cbm_regfree(&re);
+        return null;
+    }
+    if (rc == c.CBM_REG_ETOOBIG) {
+        return fmtZ(err_buf, "search_graph: {s}: {s}", .{ field, c.CBM_REG_ETOOBIG_REASON });
+    }
+    return fmtZ(err_buf, "search_graph: invalid {s} regex: check for unbalanced (), [], or {{}}", .{field});
+}
+
 fn handleSearchGraphFlagged(args: CStr, project: HeapStr) HeapStr {
     var path: [1024]u8 = undefined;
     if (project == null or project[0] == 0) return mcp.projectNotFoundResult(project);
@@ -738,6 +754,11 @@ fn handleSearchGraphFlagged(args: CStr, project: HeapStr) HeapStr {
     var s = SearchStrings.read(args);
     defer s.deinit();
     const has_query = hasText(s.query);
+    if (!has_query) {
+        var regex_err: [256]u8 = undefined;
+        if (validateSearchRegex("name_pattern", s.name_pattern, &regex_err)) |msg| return textResult(msg, true);
+        if (validateSearchRegex("qn_pattern", s.qn_pattern, &regex_err)) |msg| return textResult(msg, true);
+    }
     var params = std.mem.zeroes(c.cbm_search_params_t);
     params.project = project;
     params.label = s.label;
@@ -982,6 +1003,11 @@ fn handleSearchGraphCatalog(args: CStr, requested: *const mcp.ProjectScope) Heap
     var s = SearchStrings.read(args);
     defer s.deinit();
     const has_query = hasText(s.query);
+    if (semantic == null and !has_query) {
+        var regex_err: [256]u8 = undefined;
+        if (validateSearchRegex("name_pattern", s.name_pattern, &regex_err)) |msg| return textResult(msg, true);
+        if (validateSearchRegex("qn_pattern", s.qn_pattern, &regex_err)) |msg| return textResult(msg, true);
+    }
     const offset = intArg(args, "offset", 0);
     const limit = intArg(args, "limit", if (has_query) BM25_DEFAULT_LIMIT else c.CBM_DEFAULT_SEARCH_LIMIT);
     var output = std.mem.zeroes(c.cbm_search_output_t);
@@ -1072,6 +1098,8 @@ pub fn handleSearchGraph(_: *Server, args: CStr) HeapStr {
 
 // ── query_graph ──────────────────────────────────────────────────
 
+const MCP_QUERY_GRAPH_OUTPUT_MAX: usize = 16 * 1024 * 1024;
+
 pub fn handleQueryGraph(_: *Server, args: CStr) HeapStr {
     const query = strArg(args, "query");
     const project = mcp.getProjectArg(args);
@@ -1142,5 +1170,12 @@ pub fn handleQueryGraph(_: *Server, args: CStr) HeapStr {
     _ = c.yyjson_mut_obj_add_int(doc, root, "total", result.row_count);
     if (result.warning != null) _ = c.yyjson_mut_obj_add_str(doc, root, "warning", result.warning);
     // The doc borrows result strings: serialize before result_free (deferred).
-    return mcp.docResult(doc);
+    const payload = mcp.docToStr(doc);
+    c.yyjson_mut_doc_free(doc);
+    if (payload == null) return textResult("query_graph output allocation failed", true);
+    if (c.strlen(payload) > MCP_QUERY_GRAPH_OUTPUT_MAX) {
+        c.free(payload);
+        return textResult("query_graph output exceeded its 16 MiB byte limit — use narrower filters or add LIMIT", true);
+    }
+    return mcp.textResultOwned(payload, false);
 }
