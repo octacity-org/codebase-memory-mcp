@@ -12964,6 +12964,17 @@ TEST(doc_links_namespace_and_target_allowlist) {
         gb, "Function", "Init", "doc-links-ns.pkg.Init", "pkg/init.go", 1, 5,
         "{\"docstring\":\"Loads [Config], [pkg.Config], [ReadmeOnly], and [Makefile].\"}");
 
+    /* External qualified ref must NOT fall back to a bare short name: the
+     * project has a single unique `add` method on Cart, yet
+     * `{@link java.util.List#add}` must stay unresolved. */
+    int64_t id_java_add = cbm_gbuf_upsert_node(
+        gb, "Method", "add", "doc-links-ns.src.Cart.add", "src/Cart.java", 1, 3, "{}");
+    int64_t id_java_caller = cbm_gbuf_upsert_node(
+        gb, "Method", "checkout", "doc-links-ns.src.Order.checkout", "src/Order.java", 1, 4,
+        "{\"docstring\":\"Appends via {@link java.util.List#add}.\"}");
+    ASSERT_GT(id_java_add, 0);
+    ASSERT_GT(id_java_caller, 0);
+
     cbm_pipeline_ctx_t ctx = {0};
     ctx.project_name = proj;
     ctx.gbuf = gb;
@@ -12995,13 +13006,14 @@ TEST(doc_links_namespace_and_target_allowlist) {
     ASSERT_TRUE(saw_cfg);
     ASSERT_FALSE(saw_bad_target);
 
-    /* 3 linked (deduped) + 3 unresolved (MyNs.Missing.Bar, ReadmeOnly, Makefile) = 6 found. */
+    /* 3 linked (deduped) + 4 unresolved (MyNs.Missing.Bar, ReadmeOnly,
+     * Makefile, java.util.List.add) = 7 found. */
     const cbm_gbuf_node_t *pnode = cbm_gbuf_find_by_qn(gb, proj);
     ASSERT_NOT_NULL(pnode);
     ASSERT_NOT_NULL(pnode->properties_json);
-    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"found\":6"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"found\":7"));
     ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"linked\":3"));
-    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"unresolved\":3"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"unresolved\":4"));
 
     cbm_gbuf_free(gb);
     PASS();
@@ -13065,7 +13077,7 @@ TEST(doc_links_incremental_matches_full) {
     cbm_node_free_fields(&pn2);
     cbm_store_close(s2);
 
-    /* 3. Edit b.go to define a second Worker -> [Worker] becomes ambiguous and
+    /* 3. Add sub/dup.go defining a second Worker -> [Worker] becomes ambiguous and
      * its stale MENTIONS edge must be removed on incremental reindex. */
     char sub_dir[512];
     snprintf(sub_dir, sizeof(sub_dir), "%s/sub", g_lang_tmpdir);

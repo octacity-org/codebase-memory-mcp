@@ -803,20 +803,13 @@ fn extractDocRefs(lang: c.CBMLanguage, doc: []const u8, out: *RefList) void {
 
 fn isDefinitionTarget(node: *const Node) bool {
     if (node.label == null) return false;
+    if (c.cbm_label_is_type_like(node.label)) return true;
     const defs = [_][*:0]const u8{
         "Function",
         "Method",
-        "Class",
-        "Struct",
-        "Interface",
-        "Enum",
-        "Type",
-        "Trait",
         "Field",
         "Variable",
-        "Constant",
         "Macro",
-        "Property",
     };
     for (defs) |d| {
         if (util.streq(node.label, d)) return true;
@@ -893,8 +886,10 @@ fn resolveDocRef(gb: *const Gbuf, src: *const Node, ref: *const DocRef) ResolveO
     // Try the full qualified suffix first; if zero definitions match (e.g.
     // C# namespace `MyNs.Foo.Bar` or PHP `\App\Service::handle` where CBM's
     // QN is path-derived like `proj.src.Foo.Bar`), progressively drop leading
-    // qualifiers (`Foo.Bar`, then `Bar`), requiring exactly one match at each
-    // step and stopping immediately on ambiguity (>1 match).
+    // qualifiers down to `Type.member`, requiring exactly one match at each
+    // step and stopping immediately on ambiguity (>1 match). Never fall back
+    // from a qualified reference to a bare short name so external library refs
+    // like `java.util.List#add` cannot bind to an unrelated project `add`.
     var suffix: []const u8 = text;
     while (true) {
         var match_id: i64 = 0;
@@ -922,8 +917,9 @@ fn resolveDocRef(gb: *const Gbuf, src: *const Node, ref: *const DocRef) ResolveO
         if (saw_self) return .self_ref;
 
         const next_dot = std.mem.indexOfScalar(u8, suffix, '.') orelse return .unresolved;
-        suffix = suffix[next_dot + 1 ..];
-        if (suffix.len == 0) return .unresolved;
+        const next_suffix = suffix[next_dot + 1 ..];
+        if (std.mem.indexOfScalar(u8, next_suffix, '.') == null) return .unresolved;
+        suffix = next_suffix;
     }
 }
 
