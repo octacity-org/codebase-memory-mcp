@@ -92,10 +92,6 @@ fn isIdentChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
-fn isSpace(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
-}
-
 fn isNoiseWord(w: []const u8) bool {
     const words = [_][]const u8{
         "true",
@@ -294,10 +290,6 @@ fn stripRustDisambiguator(s: []const u8) []const u8 {
 fn normalizeAndAdd(raw_in: []const u8, lang: c.CBMLanguage, out: *RefList) void {
     var s = std.mem.trim(u8, raw_in, " \t\r\n`'\"");
     if (s.len == 0 or isUrlLike(s)) return;
-    // Reject anything with whitespace inside.
-    for (s) |ch| {
-        if (isSpace(ch)) return;
-    }
 
     var local_only = false;
 
@@ -811,24 +803,25 @@ fn extractDocRefs(lang: c.CBMLanguage, doc: []const u8, out: *RefList) void {
 
 fn isDefinitionTarget(node: *const Node) bool {
     if (node.label == null) return false;
-    const non_defs = [_][*:0]const u8{
-        "Project",
-        "Branch",
-        "Folder",
-        "File",
-        "Route",
-        "Process",
-        "EnvVar",
-        "Channel",
-        "Decorator",
-        "Resource",
-        "Chart",
-        "Package",
+    const defs = [_][*:0]const u8{
+        "Function",
+        "Method",
+        "Class",
+        "Struct",
+        "Interface",
+        "Enum",
+        "Type",
+        "Trait",
+        "Field",
+        "Variable",
+        "Constant",
+        "Macro",
+        "Property",
     };
-    for (non_defs) |nd| {
-        if (util.streq(node.label, nd)) return false;
+    for (defs) |d| {
+        if (util.streq(node.label, d)) return true;
     }
-    return true;
+    return false;
 }
 
 fn qnMatchesSuffix(qn_c: CStr, suffix: []const u8) bool {
@@ -872,40 +865,66 @@ fn resolveDocRef(gb: *const Gbuf, src: *const Node, ref: *const DocRef) ResolveO
         return .unresolved;
     }
 
-    var match_id: i64 = 0;
-    var match_count: usize = 0;
-    var saw_self = false;
-
-    for (0..ix(count)) |i| {
-        const cand: *const Node = @as(?*const Node, nodes[i]) orelse continue;
-        if (!isDefinitionTarget(cand)) continue;
-
-        const matches = if (ref.local_only)
-            sameFile(cand.file_path, src.file_path) and (dot_pos == null or qnMatchesSuffix(cand.qualified_name, text))
-        else if (dot_pos != null)
-            qnMatchesSuffix(cand.qualified_name, text)
-        else
-            true;
-
-        if (!matches) continue;
-        if (cand.id == src.id) {
-            saw_self = true;
-            continue;
+    if (ref.local_only) {
+        var match_id: i64 = 0;
+        var match_count: usize = 0;
+        var saw_self = false;
+        for (0..ix(count)) |i| {
+            const cand: *const Node = @as(?*const Node, nodes[i]) orelse continue;
+            if (!isDefinitionTarget(cand)) continue;
+            if (!sameFile(cand.file_path, src.file_path)) continue;
+            if (dot_pos != null and !qnMatchesSuffix(cand.qualified_name, text)) continue;
+            if (cand.id == src.id) {
+                saw_self = true;
+                continue;
+            }
+            match_id = cand.id;
+            match_count += 1;
+            if (match_count > 1) return .unresolved;
         }
-        match_id = cand.id;
-        match_count += 1;
-        if (match_count > 1) return .unresolved; // ambiguous -> no edge
+        if (match_count == 1) {
+            if (saw_self) return .unresolved;
+            return .{ .linked = match_id };
+        }
+        if (saw_self) return .self_ref;
+        return .unresolved;
     }
 
-    if (match_count == 1) {
-        // If another candidate was self alongside one non-self candidate for
-        // a qualified/local ref, that ref is still ambiguous unless it was an
-        // unambiguous non-self match.
-        if (saw_self) return .unresolved;
-        return .{ .linked = match_id };
+    // Try the full qualified suffix first; if zero definitions match (e.g.
+    // C# namespace `MyNs.Foo.Bar` or PHP `\App\Service::handle` where CBM's
+    // QN is path-derived like `proj.src.Foo.Bar`), progressively drop leading
+    // qualifiers (`Foo.Bar`, then `Bar`), requiring exactly one match at each
+    // step and stopping immediately on ambiguity (>1 match).
+    var suffix: []const u8 = text;
+    while (true) {
+        var match_id: i64 = 0;
+        var match_count: usize = 0;
+        var saw_self = false;
+        const is_qualified = std.mem.indexOfScalar(u8, suffix, '.') != null;
+
+        for (0..ix(count)) |i| {
+            const cand: *const Node = @as(?*const Node, nodes[i]) orelse continue;
+            if (!isDefinitionTarget(cand)) continue;
+            if (is_qualified and !qnMatchesSuffix(cand.qualified_name, suffix)) continue;
+            if (cand.id == src.id) {
+                saw_self = true;
+                continue;
+            }
+            match_id = cand.id;
+            match_count += 1;
+            if (match_count > 1) return .unresolved; // ambiguous -> no edge
+        }
+
+        if (match_count == 1) {
+            if (saw_self) return .unresolved;
+            return .{ .linked = match_id };
+        }
+        if (saw_self) return .self_ref;
+
+        const next_dot = std.mem.indexOfScalar(u8, suffix, '.') orelse return .unresolved;
+        suffix = suffix[next_dot + 1 ..];
+        if (suffix.len == 0) return .unresolved;
     }
-    if (saw_self) return .self_ref;
-    return .unresolved;
 }
 
 // ── Node collection & Project node stamping ─────────────────────────
@@ -1012,6 +1031,8 @@ pub export fn cbm_pipeline_pass_doc_links(ctx_c: ?*Ctx) c_int {
 
     var refs: RefList = .{};
     defer refs.deinit();
+    var linked_targets: std.ArrayList(i64) = .empty;
+    defer linked_targets.deinit(gpa);
 
     for (sources.nodes.items) |src| {
         const lang = langFromFilePath(src.file_path);
@@ -1030,6 +1051,7 @@ pub export fn cbm_pipeline_pass_doc_links(ctx_c: ?*Ctx) c_int {
         if (ds_ptr == null or ds_len == 0) continue;
 
         refs.items.clearRetainingCapacity();
+        linked_targets.clearRetainingCapacity();
         extractDocRefs(lang, ds_ptr[0..ds_len], &refs);
 
         for (refs.items.items) |*ref| {
@@ -1040,9 +1062,19 @@ pub export fn cbm_pipeline_pass_doc_links(ctx_c: ?*Ctx) c_int {
                     unresolved += 1;
                 },
                 .linked => |target_id| {
-                    found += 1;
-                    linked += 1;
-                    emitMentionsEdge(gb, src.id, target_id, ref);
+                    var already_linked = false;
+                    for (linked_targets.items) |seen_id| {
+                        if (seen_id == target_id) {
+                            already_linked = true;
+                            break;
+                        }
+                    }
+                    if (!already_linked) {
+                        linked_targets.append(gpa, target_id) catch {};
+                        found += 1;
+                        linked += 1;
+                        emitMentionsEdge(gb, src.id, target_id, ref);
+                    }
                 },
             }
         }
