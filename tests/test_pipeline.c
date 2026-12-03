@@ -12644,6 +12644,499 @@ TEST(pipeline_cpp_overloads_are_listed_as_variants_c1) {
     PASS();
 }
 
+/* Issue #157: verify per-language doc-comment reference extraction across all
+ * supported languages (C#, Go, Java, Kotlin, Rust, Perl, TS/JS, PHP, C). */
+TEST(doc_links_extract_all_languages) {
+    char out[1024];
+
+    /* C#: XML cref + generic/param stripping + backtick */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_CSHARP,
+                  "<see cref=\"T:MyNs.Foo.Bar(int)\"/> <seealso cref=\"Helper\"/> `Cache`", out,
+                  sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "MyNs.Foo.Bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+    ASSERT_NOT_NULL(strstr(out, "Cache\n"));
+
+    /* Go: bracket doc links + pointer receiver + backtick; skip Markdown URL */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_GO,
+                  "Uses [Worker], [*Pool.Submit], `Config`, and [docs](https://example.com).", out,
+                  sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Worker\n"));
+    ASSERT_NOT_NULL(strstr(out, "Pool.Submit\n"));
+    ASSERT_NOT_NULL(strstr(out, "Config\n"));
+    ASSERT_TRUE(strstr(out, "example") == NULL);
+
+    /* Java: {@link}, local #member, @see, @throws, <code> */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_JAVA,
+                  "Calls {@link Foo#bar(int, String) label} and {@link #localHelper}.\n"
+                  "@see Baz\n@throws BadInputException\n<code>MyUtil</code>",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Foo.bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "#localHelper\n"));
+    ASSERT_NOT_NULL(strstr(out, "Baz\n"));
+    ASSERT_NOT_NULL(strstr(out, "BadInputException\n"));
+    ASSERT_NOT_NULL(strstr(out, "MyUtil\n"));
+
+    /* Kotlin: KDoc [Target], [label][Target], @see; skip URL */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_KOTLIN,
+                  "See [Foo.bar], [click][Other.run], [site](https://example.com).\n@see Helper",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Foo.bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "Other.run\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+    ASSERT_TRUE(strstr(out, "example") == NULL);
+
+    /* Rust: intra-doc links, disambiguator, ref def, skip fenced code block */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_RUST,
+                  "See [Foo::bar], [`crate::engine::Run`], [cfg][struct@Config], "
+                  "[h](helper_fn).\n[r]: Target\n```rust\nlet x = `FencedSym`;\n```",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Foo.bar\n"));
+    ASSERT_NOT_NULL(strstr(out, "engine.Run\n"));
+    ASSERT_NOT_NULL(strstr(out, "Config\n"));
+    ASSERT_NOT_NULL(strstr(out, "helper_fn\n"));
+    ASSERT_NOT_NULL(strstr(out, "Target\n"));
+    ASSERT_TRUE(strstr(out, "FencedSym") == NULL);
+
+    /* Perl: POD L<...>, L<text|target>, L</local>, C<...>; skip manpages/URLs */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_PERL,
+                  "See L<My::Mod/do_work>, L<other|Other::Sub>, L</local_sub>, "
+                  "C<helper_sub()>, L<perlfunc(1)>, L<https://example.com>.",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "My.Mod.do_work\n"));
+    ASSERT_NOT_NULL(strstr(out, "Other.Sub\n"));
+    ASSERT_NOT_NULL(strstr(out, "#local_sub\n"));
+    ASSERT_NOT_NULL(strstr(out, "helper_sub\n"));
+    ASSERT_TRUE(strstr(out, "perlfunc") == NULL);
+
+    /* TypeScript / JavaScript: JSDoc/TSDoc {@link}, {@linkcode}, @see, backtick */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_TYPESCRIPT,
+                  "Uses {@link Service#start | start}, {@linkcode Helper}, `runTask()`.\n"
+                  "@see Config",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "Service.start\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+    ASSERT_NOT_NULL(strstr(out, "runTask\n"));
+    ASSERT_NOT_NULL(strstr(out, "Config\n"));
+
+    /* PHP: @see, @throws, {@link}, namespace + :: normalization */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_PHP,
+                  "@see \\App\\Service::handle()\n@throws \\App\\DomainException\n{@link Helper}",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "App.Service.handle\n"));
+    ASSERT_NOT_NULL(strstr(out, "App.DomainException\n"));
+    ASSERT_NOT_NULL(strstr(out, "Helper\n"));
+
+    /* C: Doxygen @see/\ref/#sym, kernel-doc func(), backtick; skip #include/if() */
+    ASSERT_GT(cbm_doc_links_extract_for_tests(
+                  CBM_LANG_C,
+                  "@see init_pool\n\\ref free_pool\nUses #pool_reset, worker_step(), "
+                  "`pool_state`, #include, if().",
+                  out, sizeof(out)),
+              0);
+    ASSERT_NOT_NULL(strstr(out, "init_pool\n"));
+    ASSERT_NOT_NULL(strstr(out, "free_pool\n"));
+    ASSERT_NOT_NULL(strstr(out, "pool_reset\n"));
+    ASSERT_NOT_NULL(strstr(out, "worker_step\n"));
+    ASSERT_NOT_NULL(strstr(out, "pool_state\n"));
+    ASSERT_TRUE(strstr(out, "include") == NULL);
+
+    PASS();
+}
+
+/* Issue #157: unambiguous refs emit MENTIONS edges; ambiguous/missing refs emit
+ * no edge; self-mentions are ignored; Project node receives doc_links stats. */
+TEST(doc_links_resolution_unambiguous_and_ambiguous) {
+    const char *proj = "doc-links-unit";
+    cbm_gbuf_t *gb = cbm_gbuf_new(proj, "/tmp/doc-links-unit");
+    ASSERT_NOT_NULL(gb);
+
+    cbm_gbuf_upsert_node(gb, "Project", proj, proj, NULL, 0, 0,
+                         "{\"coverage_version\":1,\"index_format\":1}");
+
+    int64_t id_unique = cbm_gbuf_upsert_node(gb, "Function", "UniqueHelper",
+                                             "doc-links-unit.pkg.UniqueHelper", "pkg/a.go", 1, 3,
+                                             "{}");
+    int64_t id_dup_a = cbm_gbuf_upsert_node(gb, "Method", "dup", "doc-links-unit.pkg.Alpha.dup",
+                                            "pkg/a.go", 5, 8, "{}");
+    int64_t id_dup_b = cbm_gbuf_upsert_node(gb, "Method", "dup", "doc-links-unit.pkg.Beta.dup",
+                                            "pkg/b.go", 5, 8, "{}");
+    ASSERT_GT(id_unique, 0);
+    ASSERT_GT(id_dup_a, 0);
+    ASSERT_GT(id_dup_b, 0);
+
+    /* Documented Go function referencing:
+     * - Caller (self -> ignored)
+     * - UniqueHelper (unique -> linked)
+     * - dup (ambiguous -> unresolved, no edge)
+     * - Alpha.dup (qualified -> unique -> linked)
+     * - NoSuchSymbol (missing -> unresolved, no edge) */
+    int64_t id_caller = cbm_gbuf_upsert_node(
+        gb, "Function", "Caller", "doc-links-unit.pkg.Caller", "pkg/a.go", 10, 15,
+        "{\"docstring\":\"`Caller` delegates to [UniqueHelper], [dup], [Alpha.dup], "
+        "and [NoSuchSymbol].\"}");
+    ASSERT_GT(id_caller, 0);
+
+    /* Java local-scope #dup inside pkg/a.java resolves uniquely in same file. */
+    int64_t id_jlocal = cbm_gbuf_upsert_node(gb, "Method", "dup", "doc-links-unit.J.dup",
+                                             "pkg/J.java", 10, 12, "{}");
+    int64_t id_jcaller = cbm_gbuf_upsert_node(
+        gb, "Method", "run", "doc-links-unit.J.run", "pkg/J.java", 1, 8,
+        "{\"docstring\":\"See {@link #dup}.\"}");
+    ASSERT_GT(id_jlocal, 0);
+    ASSERT_GT(id_jcaller, 0);
+
+    cbm_pipeline_ctx_t ctx = {0};
+    ctx.project_name = proj;
+    ctx.gbuf = gb;
+    int linked = cbm_pipeline_pass_doc_links(&ctx);
+    ASSERT_EQ(linked, 3);
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int ec = 0;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_type(gb, "MENTIONS", &edges, &ec), 0);
+    ASSERT_EQ(ec, 3);
+
+    bool saw_unique = false;
+    bool saw_alpha_dup = false;
+    bool saw_jlocal = false;
+    bool saw_beta_dup = false;
+    bool saw_self = false;
+    for (int i = 0; i < ec; i++) {
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_unique) {
+            saw_unique = true;
+        }
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_dup_a) {
+            saw_alpha_dup = true;
+        }
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_dup_b) {
+            saw_beta_dup = true;
+        }
+        if (edges[i]->source_id == id_caller && edges[i]->target_id == id_caller) {
+            saw_self = true;
+        }
+        if (edges[i]->source_id == id_jcaller && edges[i]->target_id == id_jlocal) {
+            saw_jlocal = true;
+        }
+    }
+    ASSERT_TRUE(saw_unique);
+    ASSERT_TRUE(saw_alpha_dup);
+    ASSERT_TRUE(saw_jlocal);
+    ASSERT_FALSE(saw_beta_dup);
+    ASSERT_FALSE(saw_self);
+
+    /* Project node carries doc_links stats while preserving existing stamps. */
+    const cbm_gbuf_node_t *pnode = cbm_gbuf_find_by_qn(gb, proj);
+    ASSERT_NOT_NULL(pnode);
+    ASSERT_NOT_NULL(pnode->properties_json);
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"coverage_version\":1"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"index_format\":1"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"doc_links\":"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"found\":5"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"linked\":3"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"unresolved\":2"));
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* Issue #157: full pipeline run emits MENTIONS edges from real doc comments. */
+TEST(doc_links_end_to_end_pipeline) {
+    const char *files[] = {"app.go", "util.c"};
+    const char *contents[] = {
+        "package app\n\n"
+        "// Worker does the real job.\n"
+        "func Worker() int { return 1 }\n\n"
+        "// Entry calls [Worker] and mentions [MissingTarget].\n"
+        "func Entry() int { return 0 }\n",
+        "int helper_init(void) { return 0; }\n\n"
+        "/* Calls helper_init() at startup. */\n"
+        "int main_run(void) { return 0; }\n",
+    };
+    if (setup_lang_repo(files, contents, 2) != 0) {
+        FAIL("tmpdir");
+    }
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, NULL, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = th_open_repo_store(g_lang_tmpdir);
+    ASSERT_NOT_NULL(s);
+    char proj[256];
+    snprintf(proj, sizeof(proj), "%s", cbm_pipeline_project_name(p));
+
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, proj, "MENTIONS", &edges, &ec), CBM_STORE_OK);
+    ASSERT_EQ(ec, 2);
+    cbm_store_free_edges(edges, ec);
+
+    cbm_node_t pnode = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, proj, proj, &pnode), CBM_STORE_OK);
+    ASSERT_NOT_NULL(pnode.properties_json);
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"doc_links\":"));
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"found\":3"));
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"linked\":2"));
+    ASSERT_NOT_NULL(strstr(pnode.properties_json, "\"unresolved\":1"));
+    cbm_node_free_fields(&pnode);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    PASS();
+}
+
+/* Issue #157 review fixes:
+ * - Namespace-qualified C# cref / PHP @see resolve by stripping leading
+ *   namespace qualifiers when CBM's path-derived QN differs from namespace.
+ * - Non-code labels (Section markdown headings, Module nodes) are neither
+ *   valid targets nor ambiguity sources.
+ * - Duplicate forms naming the same target in one doc comment emit one edge
+ *   and increment linked once. */
+TEST(doc_links_namespace_and_target_allowlist) {
+    const char *proj = "doc-links-ns";
+    cbm_gbuf_t *gb = cbm_gbuf_new(proj, "/tmp/doc-links-ns");
+    ASSERT_NOT_NULL(gb);
+
+    cbm_gbuf_upsert_node(gb, "Project", proj, proj, NULL, 0, 0,
+                         "{\"coverage_version\":1,\"index_format\":1}");
+
+    /* Path-derived QNs differ from language namespaces (src/Foo.cs vs MyNs.Foo,
+     * app/Service.php vs \App\Service). */
+    int64_t id_cs_bar =
+        cbm_gbuf_upsert_node(gb, "Method", "Bar", "doc-links-ns.src.Foo.Bar", "src/Foo.cs", 5, 8,
+                             "{}");
+    int64_t id_cs_other_bar = cbm_gbuf_upsert_node(
+        gb, "Method", "Bar", "doc-links-ns.src.Other.Bar", "src/Other.cs", 5, 8, "{}");
+    int64_t id_php_handle = cbm_gbuf_upsert_node(
+        gb, "Method", "handle", "doc-links-ns.app.Service.handle", "app/Service.php", 4, 9, "{}");
+
+    /* Section (Markdown heading) and Module nodes share names with code or stand alone. */
+    int64_t id_cfg_struct = cbm_gbuf_upsert_node(
+        gb, "Struct", "Config", "doc-links-ns.pkg.Config", "pkg/cfg.go", 1, 4, "{}");
+    int64_t id_cfg_section = cbm_gbuf_upsert_node(
+        gb, "Section", "Config", "doc-links-ns.README.Config", "README.md", 1, 5, "{}");
+    int64_t id_readme_only = cbm_gbuf_upsert_node(
+        gb, "Section", "ReadmeOnly", "doc-links-ns.README.ReadmeOnly", "README.md", 6, 9, "{}");
+    int64_t id_makefile_mod = cbm_gbuf_upsert_node(
+        gb, "Module", "Makefile", "doc-links-ns.Makefile", "Makefile", 1, 1, "{}");
+    ASSERT_GT(id_cs_bar, 0);
+    ASSERT_GT(id_cs_other_bar, 0);
+    ASSERT_GT(id_php_handle, 0);
+    ASSERT_GT(id_cfg_struct, 0);
+    ASSERT_GT(id_cfg_section, 0);
+    ASSERT_GT(id_readme_only, 0);
+    ASSERT_GT(id_makefile_mod, 0);
+
+    /* C# caller:
+     * - MyNs.Foo.Bar -> strips MyNs -> Foo.Bar -> unique match id_cs_bar
+     * - MyNs.Missing.Bar -> strips to Bar -> 2 matches -> ambiguous (unresolved) */
+    int64_t id_cs_caller = cbm_gbuf_upsert_node(
+        gb, "Method", "Run", "doc-links-ns.src.Runner.Run", "src/Runner.cs", 1, 6,
+        "{\"docstring\":\"<see cref=\\\"T:MyNs.Foo.Bar(int)\\\"/> "
+        "<see cref=\\\"MyNs.Missing.Bar\\\"/>\"}");
+
+    /* PHP caller: \App\Service::handle() -> strips App -> Service.handle -> id_php_handle */
+    int64_t id_php_caller = cbm_gbuf_upsert_node(
+        gb, "Method", "dispatch", "doc-links-ns.app.Controller.dispatch", "app/Controller.php", 1,
+        6, "{\"docstring\":\"@see \\\\App\\\\Service::handle()\"}");
+
+    /* Go caller:
+     * - [Config] and [pkg.Config] both name id_cfg_struct (counted once, Section ignored)
+     * - [ReadmeOnly] (Section only) and [Makefile] (Module only) -> unresolved, no edges */
+    int64_t id_go_caller = cbm_gbuf_upsert_node(
+        gb, "Function", "Init", "doc-links-ns.pkg.Init", "pkg/init.go", 1, 5,
+        "{\"docstring\":\"Loads [Config], [pkg.Config], [ReadmeOnly], and [Makefile].\"}");
+
+    /* External qualified ref must NOT fall back to a bare short name: the
+     * project has a single unique `add` method on Cart, yet
+     * `{@link java.util.List#add}` must stay unresolved. */
+    int64_t id_java_add = cbm_gbuf_upsert_node(
+        gb, "Method", "add", "doc-links-ns.src.Cart.add", "src/Cart.java", 1, 3, "{}");
+    int64_t id_java_caller = cbm_gbuf_upsert_node(
+        gb, "Method", "checkout", "doc-links-ns.src.Order.checkout", "src/Order.java", 1, 4,
+        "{\"docstring\":\"Appends via {@link java.util.List#add}.\"}");
+    ASSERT_GT(id_java_add, 0);
+    ASSERT_GT(id_java_caller, 0);
+
+    cbm_pipeline_ctx_t ctx = {0};
+    ctx.project_name = proj;
+    ctx.gbuf = gb;
+    int linked = cbm_pipeline_pass_doc_links(&ctx);
+    ASSERT_EQ(linked, 3);
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int ec = 0;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_type(gb, "MENTIONS", &edges, &ec), 0);
+    ASSERT_EQ(ec, 3);
+
+    bool saw_cs = false;
+    bool saw_php = false;
+    bool saw_cfg = false;
+    bool saw_bad_target = false;
+    for (int i = 0; i < ec; i++) {
+        if (edges[i]->source_id == id_cs_caller && edges[i]->target_id == id_cs_bar) {
+            saw_cs = true;
+        } else if (edges[i]->source_id == id_php_caller && edges[i]->target_id == id_php_handle) {
+            saw_php = true;
+        } else if (edges[i]->source_id == id_go_caller && edges[i]->target_id == id_cfg_struct) {
+            saw_cfg = true;
+        } else {
+            saw_bad_target = true;
+        }
+    }
+    ASSERT_TRUE(saw_cs);
+    ASSERT_TRUE(saw_php);
+    ASSERT_TRUE(saw_cfg);
+    ASSERT_FALSE(saw_bad_target);
+
+    /* 3 linked (deduped) + 4 unresolved (MyNs.Missing.Bar, ReadmeOnly,
+     * Makefile, java.util.List.add) = 7 found. */
+    const cbm_gbuf_node_t *pnode = cbm_gbuf_find_by_qn(gb, proj);
+    ASSERT_NOT_NULL(pnode);
+    ASSERT_NOT_NULL(pnode->properties_json);
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"found\":7"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"linked\":3"));
+    ASSERT_NOT_NULL(strstr(pnode->properties_json, "\"unresolved\":4"));
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* Issue #157: incremental reindex rebuilds MENTIONS edges and doc_links stats
+ * when targets are added or become ambiguous, matching a fresh full index. */
+TEST(doc_links_incremental_matches_full) {
+    const char *files[] = {"app.go", "a.go", "b.go", "c.go"};
+    const char *contents[] = {
+        "package app\n\n"
+        "// Worker does the work.\n"
+        "func Worker() int { return 1 }\n\n"
+        "// Entry calls [Worker] and [Pending].\n"
+        "func Entry() int { return 0 }\n",
+        "package app\n\nfunc KeepA() int { return 1 }\n",
+        "package app\n\nfunc KeepB() int { return 2 }\n",
+        "package app\n\nfunc KeepC() int { return 3 }\n",
+    };
+    if (setup_lang_repo(files, contents, 4) != 0) {
+        FAIL("tmpdir");
+    }
+
+    /* 1. Initial full index: Worker linked, Pending unresolved. */
+    cbm_pipeline_t *p1 = cbm_pipeline_new(g_lang_tmpdir, NULL, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p1);
+    ASSERT_EQ(cbm_pipeline_run(p1), 0);
+    ASSERT_EQ(cbm_pipeline_get_last_route(p1), CBM_PIPELINE_ROUTE_FULL);
+    char proj[256];
+    snprintf(proj, sizeof(proj), "%s", cbm_pipeline_project_name(p1));
+    cbm_pipeline_free(p1);
+
+    /* 2. Edit a.go to add Pending -> incremental reindex links both targets. */
+    char path_a[512];
+    snprintf(path_a, sizeof(path_a), "%s/a.go", g_lang_tmpdir);
+    FILE *fa = fopen(path_a, "w");
+    ASSERT_NOT_NULL(fa);
+    fputs("package app\n\nfunc KeepA() int { return 1 }\n"
+          "func Pending() int { return 42 }\n",
+          fa);
+    fclose(fa);
+
+    cbm_pipeline_t *p2 = cbm_pipeline_new(g_lang_tmpdir, NULL, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    ASSERT_EQ(cbm_pipeline_get_last_route(p2), CBM_PIPELINE_ROUTE_INCREMENTAL);
+    cbm_pipeline_free(p2);
+
+    cbm_store_t *s2 = th_open_repo_store(g_lang_tmpdir);
+    ASSERT_NOT_NULL(s2);
+    cbm_edge_t *edges2 = NULL;
+    int ec2 = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s2, proj, "MENTIONS", &edges2, &ec2), CBM_STORE_OK);
+    ASSERT_EQ(ec2, 2);
+    cbm_store_free_edges(edges2, ec2);
+    cbm_node_t pn2 = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s2, proj, proj, &pn2), CBM_STORE_OK);
+    ASSERT_NOT_NULL(strstr(pn2.properties_json, "\"found\":2"));
+    ASSERT_NOT_NULL(strstr(pn2.properties_json, "\"linked\":2"));
+    ASSERT_NOT_NULL(strstr(pn2.properties_json, "\"unresolved\":0"));
+    cbm_node_free_fields(&pn2);
+    cbm_store_close(s2);
+
+    /* 3. Add sub/dup.go defining a second Worker -> [Worker] becomes ambiguous and
+     * its stale MENTIONS edge must be removed on incremental reindex. */
+    char sub_dir[512];
+    snprintf(sub_dir, sizeof(sub_dir), "%s/sub", g_lang_tmpdir);
+    cbm_mkdir(sub_dir);
+    char path_dup[640];
+    snprintf(path_dup, sizeof(path_dup), "%s/dup.go", sub_dir);
+    FILE *fd = fopen(path_dup, "w");
+    ASSERT_NOT_NULL(fd);
+    fputs("package sub\n\nfunc Worker() int { return 99 }\n", fd);
+    fclose(fd);
+
+    cbm_pipeline_t *p3 = cbm_pipeline_new(g_lang_tmpdir, NULL, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p3);
+    ASSERT_EQ(cbm_pipeline_run(p3), 0);
+    ASSERT_EQ(cbm_pipeline_get_last_route(p3), CBM_PIPELINE_ROUTE_INCREMENTAL);
+    cbm_pipeline_free(p3);
+
+    cbm_store_t *s3 = th_open_repo_store(g_lang_tmpdir);
+    ASSERT_NOT_NULL(s3);
+    cbm_edge_t *edges3 = NULL;
+    int ec3 = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s3, proj, "MENTIONS", &edges3, &ec3), CBM_STORE_OK);
+    ASSERT_EQ(ec3, 1);
+    cbm_store_free_edges(edges3, ec3);
+    cbm_node_t pn3 = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s3, proj, proj, &pn3), CBM_STORE_OK);
+    ASSERT_NOT_NULL(strstr(pn3.properties_json, "\"found\":2"));
+    ASSERT_NOT_NULL(strstr(pn3.properties_json, "\"linked\":1"));
+    ASSERT_NOT_NULL(strstr(pn3.properties_json, "\"unresolved\":1"));
+    cbm_node_free_fields(&pn3);
+    cbm_store_close(s3);
+
+    /* 4. Fresh full index on the same final tree produces identical counts. */
+    th_remove_zova_user_database();
+    cbm_pipeline_t *p4 = cbm_pipeline_new(g_lang_tmpdir, NULL, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p4);
+    ASSERT_EQ(cbm_pipeline_run(p4), 0);
+    ASSERT_EQ(cbm_pipeline_get_last_route(p4), CBM_PIPELINE_ROUTE_FULL);
+    cbm_pipeline_free(p4);
+
+    cbm_store_t *s4 = th_open_repo_store(g_lang_tmpdir);
+    ASSERT_NOT_NULL(s4);
+    cbm_edge_t *edges4 = NULL;
+    int ec4 = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s4, proj, "MENTIONS", &edges4, &ec4), CBM_STORE_OK);
+    ASSERT_EQ(ec4, 1);
+    cbm_store_free_edges(edges4, ec4);
+    cbm_node_t pn4 = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s4, proj, proj, &pn4), CBM_STORE_OK);
+    ASSERT_NOT_NULL(strstr(pn4.properties_json, "\"found\":2"));
+    ASSERT_NOT_NULL(strstr(pn4.properties_json, "\"linked\":1"));
+    ASSERT_NOT_NULL(strstr(pn4.properties_json, "\"unresolved\":1"));
+    cbm_node_free_fields(&pn4);
+    cbm_store_close(s4);
+
+    teardown_lang_repo();
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
@@ -13002,4 +13495,9 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_c_enum_inside_struct_reference_resolves_c1);
     RUN_TEST(pipeline_c_variants_with_one_and_four_workers_c1);
     RUN_TEST(pipeline_cpp_overloads_are_listed_as_variants_c1);
+    RUN_TEST(doc_links_extract_all_languages);
+    RUN_TEST(doc_links_resolution_unambiguous_and_ambiguous);
+    RUN_TEST(doc_links_end_to_end_pipeline);
+    RUN_TEST(doc_links_namespace_and_target_allowlist);
+    RUN_TEST(doc_links_incremental_matches_full);
 }

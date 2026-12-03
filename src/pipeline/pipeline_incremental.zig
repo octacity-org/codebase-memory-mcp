@@ -1197,6 +1197,15 @@ fn runPostpasses(ctx: *Ctx, changed_files: [*c]FileInfo, ci: c_int, project: CSt
     _ = c.cbm_pipeline_pass_importance(ctx);
     logPassTiming("incr_importance", t);
 
+    // Doc-comment MENTIONS edges are global (a new or removed target anywhere
+    // can resolve or disambiguate references in unchanged files), and the pass
+    // stamps doc_links stats onto the Project node. Rebuild before derivedState
+    // so the digest stays consistent with a clean full index.
+    _ = c.cbm_gbuf_delete_edges_by_type(ctx.gbuf, "MENTIONS");
+    now(&t);
+    _ = c.cbm_pipeline_pass_doc_links(ctx);
+    logPassTiming("incr_doc_links", t);
+
     now(&t);
     const after = derivedState(ctx.gbuf);
     const input_unchanged = if (before) |b| derivedDigestEqual(&b.input, &after.input) else false;

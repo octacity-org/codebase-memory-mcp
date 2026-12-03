@@ -939,6 +939,9 @@ pub export fn cbm_pipeline_extract_infra_routes(
 fn predumpDeco(ctx: *Ctx) void {
     _ = c.cbm_pipeline_pass_decorator_tags(ctx.gbuf, ctx.project_name);
 }
+fn predumpDocLinks(ctx: *Ctx) void {
+    _ = c.cbm_pipeline_pass_doc_links(ctx);
+}
 fn predumpRoute(ctx: *Ctx) void {
     _ = c.cbm_pipeline_create_route_nodes(ctx.gbuf);
 }
@@ -967,6 +970,7 @@ const PredumpPass = struct {
 
 const predump_passes = [_]PredumpPass{
     .{ .run = predumpDeco, .name = "decorator_tags", .moderate_only = false },
+    .{ .run = predumpDocLinks, .name = "doc_links", .moderate_only = false },
     .{ .run = predumpCfg, .name = "configlink", .moderate_only = false },
     .{ .run = predumpRoute, .name = "route_match", .moderate_only = false },
     .{ .run = predumpSim, .name = "similarity", .moderate_only = true },

@@ -752,6 +752,14 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
 /* Pre-dump pass: decorator tags enrichment (operates on gbuf). */
 int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project);
 
+/* Pre-dump pass: link doc-comment symbol references as MENTIONS edges and
+ * stamp doc_links stats (found/linked/unresolved) on the Project node. */
+int cbm_pipeline_pass_doc_links(cbm_pipeline_ctx_t *ctx);
+
+/* Unit-test helper: extract normalized doc-comment references for a language. */
+int cbm_doc_links_extract_for_tests(CBMLanguage lang, const char *docstring, char *out,
+                                    size_t out_sz);
+
 /* Pre-dump pass: config ↔ code linking. */
 int cbm_pipeline_pass_configlink(cbm_pipeline_ctx_t *ctx);
 

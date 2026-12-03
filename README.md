@@ -308,7 +308,7 @@ in about 3 minutes, with Cypher queries and depth-5 traces in milliseconds. See
 | Tool | What it does |
 |------|--------------|
 | `index_repository` | Index a repository. The watcher keeps it fresh afterwards. |
-| `index_status` | Indexing state of a project, with a parse-coverage summary. |
+| `index_status` | Indexing state of a project, with parse-coverage and `doc_links` summaries. |
 | `check_index_coverage` | Extraction coverage per path and directory: partial parses with line ranges, skipped and excluded files, freshness. With no path arguments it covers the whole project. A best-effort signal, not a completeness guarantee. |
 | `list_projects` | Indexed projects in selector order, with `offset`/`limit` paging and optional node and edge counts. |
 | `delete_project` | Remove a project and its data from the shared database. |
@@ -362,7 +362,7 @@ with the same name gets the shortest unique parent-qualified name, such as
 **Edge types:** `CONTAINS_PACKAGE`, `CONTAINS_FOLDER`, `CONTAINS_FILE`, `DEFINES`, `DEFINES_METHOD`,
 `IMPORTS`, `CALLS`, `CALL_REFERENCE`, `HTTP_CALLS`, `ASYNC_CALLS`, `SPAWNS`, `IMPLEMENTS`, `INHERITS`,
 `HANDLES`, `USAGE`, `CONFIGURES`, `WRITES`, `MEMBER_OF`, `TESTS`, `USES_TYPE`, `EMITS`,
-`LISTENS_ON`, `DATA_FLOWS`, `SIMILAR_TO`, `SEMANTICALLY_RELATED`, `FILE_CHANGES_WITH`
+`LISTENS_ON`, `DATA_FLOWS`, `MENTIONS`, `SIMILAR_TO`, `SEMANTICALLY_RELATED`, `FILE_CHANGES_WITH`
 
 `CALLS` means invocation only. A function named as a value without being called (passed as an
 argument, assigned, Java `A::m`, Kotlin `::f`, PHP `f(...)`) becomes `CALL_REFERENCE` when the type
